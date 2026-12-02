@@ -19,17 +19,6 @@ Disclaimer: This project is completely vibe-coded by Gemini 4 Neon and is curren
 - **Phone & Tablet Compatible**:
   - `100dvh` + `visualViewport` virtual-keyboard handling, safe-area insets, GPU slide-over drawers, and iOS Safari 16px anti-zoom inputs.
 
-## Quick Start (Local)
-```powershell
-python -m http.server 8000 --directory .
-```
-Open `http://localhost:8000`.
-
-## Deploy on GitHub Pages (Recommended for Phone + Drive Sync)
-1. Push this repository to GitHub.
-2. Go to **Settings → Pages → Build and deployment** and deploy from `main` (`/ (root)`).
-3. Add your `https://<username>.github.io` origin under **Google Cloud Console → Credentials → Authorized JavaScript origins** to enable Google Drive sync on desktop and mobile.
-
 ## Privacy & Security
 - Zero backend server — your Gemini API key and Google OAuth Client ID are stored **only** in your browser's `localStorage`.
 - No credentials or API keys are committed to this repository.
