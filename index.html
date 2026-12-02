@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#131314" id="meta-theme-color" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Google AI Studio — Lag-Free Long-Context Workspace</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="js/markdown.js" defer></script>
+  <script src="js/virtual-list.js" defer></script>
+  <script src="js/store.js" defer></script>
+  <script src="js/engine.js" defer></script>
+  <script src="js/drive.js" defer></script>
+  <script src="js/app.js" defer></script>
+</head>
+<body>
+  <div class="studio-shell" id="studio-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="nav-rail" id="nav-rail" aria-label="Workspace navigation">
+      <div class="nav-header">
+        <div class="brand">
+          <span class="brand-spark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+              <path d="M12 2C12.8 7.2 16.8 11.2 22 12C16.8 12.8 12.8 16.8 12 22C11.2 16.8 7.2 12.8 2 12C7.2 11.2 11.2 7.2 12 2Z" fill="url(#spark-grad)"/>
+              <defs>
+                <linearGradient id="spark-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#8AB4F8"/>
+                  <stop offset="0.5" stop-color="#C58AF9"/>
+                  <stop offset="1" stop-color="#78D9EC"/>
+                </linearGradient>
+              </defs>
+            </svg>
+          </span>
+          <span class="brand-title">Google AI Studio</span>
+          <span class="brand-badge">TURBO</span>
+        </div>
+        <button class="icon-btn" id="toggle-left-btn" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="16" rx="2"/>
+            <line x1="9" y1="4" x2="9" y2="20"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="nav-actions">
+        <button class="primary-pill-btn" id="new-prompt-btn">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2">
+            <line x1="12" y1="5" x2="12" y2="19"/>
+            <line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+          <span>Create new prompt</span>
+        </button>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-section-label">My Library</div>
+        <ul class="session-list" id="session-list" role="list"></ul>
+      </div>
+
+      <div class="nav-section nav-stress-box">
+        <details class="stress-details">
+          <summary class="nav-section-label stress-summary">
+            <span>Stress Lab</span>
+            <span class="stress-summary-hint">1M+ tok test</span>
+          </summary>
+          <div class="stress-grid">
+            <button class="chip-btn" data-stress="turns-100">+100 Turns</button>
+            <button class="chip-btn" data-stress="turns-1000">+1,000 Turns</button>
+            <button class="chip-btn" data-stress="tokens-500k">+500k Tokens</button>
+            <button class="chip-btn accent" data-stress="tokens-1m">+1M Tokens</button>
+            <button class="chip-btn full-span" data-stress="mega-msg">200k-Char Single Turn</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="nav-footer">
+        <button class="nav-footer-btn" id="theme-toggle-btn" title="Toggle Dark/Light Theme">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+          <span id="theme-toggle-label">Light mode</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Center Workspace -->
+    <div class="workspace-main">
+      <!-- Top Studio Toolbar -->
+      <header class="top-bar">
+        <div class="top-bar-left">
+          <button class="icon-btn mobile-only" id="open-left-btn" title="Open sidebar" aria-label="Open sidebar">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="3" y1="6" x2="21" y2="6"/>
+              <line x1="3" y1="12" x2="21" y2="12"/>
+              <line x1="3" y1="18" x2="21" y2="18"/>
+            </svg>
+          </button>
+          <input
+            type="text"
+            id="prompt-title-input"
+            class="prompt-title-input"
+            value="Untitled prompt"
+            aria-label="Prompt title"
+            spellcheck="false"
+          />
+          <span class="mode-pill" id="engine-mode-pill" title="Active generation backend">Local Simulator</span>
+        </div>
+
+        <!-- Live Performance Telemetry HUD -->
+        <div class="perf-hud" id="perf-hud" title="Live performance telemetry — stays smooth at 1M+ tokens">
+          <span class="perf-metric">
+            <span class="perf-dot" id="fps-dot"></span>
+            <strong id="hud-fps">60</strong> FPS
+          </span>
+          <span class="perf-sep"></span>
+          <span class="perf-metric" title="Mounted DOM blocks vs total virtualized blocks">
+            DOM <strong id="hud-mounted">0</strong>/<span id="hud-total-blocks">0</span>
+          </span>
+          <span class="perf-sep"></span>
+          <span class="perf-metric" title="O(1) incremental token counter">
+            <strong id="hud-tokens">0</strong> tok
+          </span>
+        </div>
+
+        <div class="top-bar-right">
+          <button class="toolbar-btn drive-btn" id="drive-btn" title="Connect, save &amp; open prompts in Google Drive">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M8.5 3.5H15.5L22 14.8L18.5 20.5H5.5L2 14.8L8.5 3.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+              <path d="M8.5 3.5L15 14.8H22M2 14.8H15L11.75 20.5" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            </svg>
+            <span id="drive-btn-label">Drive</span>
+          </button>
+          <button class="toolbar-btn" id="search-btn" title="Search conversation (Ctrl+F)">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7"/>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <span>Find</span>
+          </button>
+          <button class="toolbar-btn" id="get-code-btn" title="View API snippet">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="16 18 22 12 16 6"/>
+              <polyline points="8 6 2 12 8 18"/>
+            </svg>
+            <span>Get code</span>
+          </button>
+          <button class="toolbar-btn" id="clear-chat-btn" title="Clear conversation">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"/>
+              <path d="M19 6l-1 14H6L5 6"/>
+              <path d="M10 11v6M14 11v6"/>
+            </svg>
+            <span>Clear</span>
+          </button>
+          <button class="icon-btn" id="toggle-right-btn" title="Toggle Run settings" aria-label="Toggle Run settings">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="4" y1="21" x2="4" y2="14"/>
+              <line x1="4" y1="10" x2="4" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="12"/>
+              <line x1="12" y1="8" x2="12" y2="3"/>
+              <line x1="20" y1="21" x2="20" y2="16"/>
+              <line x1="20" y1="12" x2="20" y2="3"/>
+              <line x1="1" y1="14" x2="7" y2="14"/>
+              <line x1="9" y1="8" x2="15" y2="8"/>
+              <line x1="17" y1="16" x2="23" y2="16"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Collapsible System Instructions Bar -->
+      <section class="system-instructions-bar" id="system-instructions-bar">
+        <button class="sys-toggle" id="sys-toggle-btn" aria-expanded="false">
+          <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="9 18 15 12 9 6"/>
+          </svg>
+          <span class="sys-label">System Instructions</span>
+          <span class="sys-preview" id="sys-preview">Optional tone and style instructions for the model</span>
+        </button>
+        <div class="sys-body" id="sys-body" hidden>
+          <textarea
+            id="system-instruction-input"
+            rows="3"
+            placeholder="e.g., You are a helpful systems architect. Be concise, precise, and include working code examples."
+          ></textarea>
+        </div>
+      </section>
+
+      <!-- Fast Non-Blocking Search Drawer -->
+      <div class="search-drawer" id="search-drawer" hidden>
+        <div class="search-drawer-inner">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <input type="text" id="search-input" placeholder="Instant virtualized search across all turns &amp; chunks..." />
+          <span class="search-count" id="search-count">0 matches</span>
+          <button class="icon-btn sm" id="search-prev-btn" title="Previous match">&#8593;</button>
+          <button class="icon-btn sm" id="search-next-btn" title="Next match">&#8595;</button>
+          <button class="icon-btn sm" id="search-close-btn" title="Close">&times;</button>
+        </div>
+      </div>
+
+      <!-- Virtualized Chat Viewport -->
+      <main class="chat-stage" id="chat-stage">
+        <div class="virtual-viewport" id="virtual-viewport" tabindex="0" aria-label="Conversation history">
+          <!-- Empty State Welcome -->
+          <div class="empty-state" id="empty-state">
+            <div class="empty-spark">
+              <svg viewBox="0 0 24 24" width="36" height="36" fill="none">
+                <path d="M12 2C12.8 7.2 16.8 11.2 22 12C16.8 12.8 12.8 16.8 12 22C11.2 16.8 7.2 12.8 2 12C7.2 11.2 11.2 7.2 12 2Z" fill="url(#spark-grad-lg)"/>
+                <defs>
+                  <linearGradient id="spark-grad-lg" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#8AB4F8"/>
+                    <stop offset="0.5" stop-color="#C58AF9"/>
+                    <stop offset="1" stop-color="#78D9EC"/>
+                  </linearGradient>
+                </defs>
+              </svg>
+            </div>
+            <h1>Build with Gemini — Zero Context Lag</h1>
+            <p class="empty-subtitle">
+              Engineered with a Fenwick-tree virtual scroller, automatic mega-message chunking,
+              LRU-cached Markdown rendering, and O(1) incremental token accounting.
+            </p>
+            <div class="starter-cards">
+              <button class="starter-card" data-prompt="Explain how Fenwick trees make dynamic-height virtual scrolling O(log N) for 1M-token chat UIs, with a concise JS example.">
+                <strong>Architecture Deep Dive</strong>
+                <span>Fenwick tree virtual scrolling &amp; code</span>
+              </button>
+              <button class="starter-card" data-prompt="Generate a Markdown comparison table of C++, Rust, and TypeScript for high-throughput parsing, plus a benchmark snippet.">
+                <strong>Rich Markdown &amp; Tables</strong>
+                <span>Test formatted tables and syntax blocks</span>
+              </button>
+              <button class="starter-card" data-stress-trigger="tokens-1m">
+                <strong>Stress Test: 1,000,000 Tokens</strong>
+                <span>Inject 1M tokens instantly &amp; scroll at 60 FPS</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Virtualizer Spacer & Active Layer -->
+          <div class="virtual-spacer" id="virtual-spacer" hidden>
+            <div class="virtual-items-layer" id="virtual-items-layer"></div>
+          </div>
+        </div>
+
+        <!-- Floating Jump Controls -->
+        <div class="jump-controls" id="jump-controls" hidden>
+          <button class="jump-btn" id="jump-top-btn" title="Jump to top">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="18 15 12 9 6 15"/>
+            </svg>
+          </button>
+          <button class="jump-btn primary" id="jump-bottom-btn" title="Jump to latest turn">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+            <span id="jump-bottom-label">Latest</span>
+          </button>
+        </div>
+      </main>
+
+      <!-- Bottom Prompt Composer -->
+      <footer class="composer-wrap">
+        <div class="composer-box" id="composer-box">
+          <div class="attachment-strip" id="attachment-strip" hidden></div>
+          <div class="composer-row">
+            <label class="icon-btn attach-btn" title="Attach text/code file to context">
+              <input type="file" id="file-attach-input" hidden multiple accept=".txt,.md,.json,.js,.ts,.cpp,.h,.py,.html,.css,.csv,.log" />
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"/>
+                <line x1="12" y1="8" x2="12" y2="16"/>
+                <line x1="8" y1="12" x2="16" y2="12"/>
+              </svg>
+            </label>
+
+            <textarea
+              id="prompt-input"
+              rows="1"
+              placeholder="Type something or paste huge text (100k+ chars won't lag!)..."
+              aria-label="Prompt input"
+            ></textarea>
+
+            <div class="composer-actions">
+              <span class="draft-tokens" id="draft-tokens" title="Estimated tokens in current draft">0 tok</span>
+              <button class="run-btn" id="run-btn" title="Run prompt (Ctrl+Enter)">
+                <span id="run-btn-label">Run</span>
+                <kbd>Ctrl &#8629;</kbd>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="composer-footnote">
+          <span id="scroll-position-indicator">Turn 0 / 0</span>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Right Run Settings Inspector -->
+    <aside class="settings-panel" id="settings-panel" aria-label="Run settings">
+      <div class="settings-header">
+        <h2>Run settings</h2>
+        <div class="settings-header-actions">
+          <button class="icon-btn sm" id="reset-settings-btn" title="Reset defaults">Reset</button>
+          <button class="icon-btn mobile-only" id="close-right-btn" title="Close settings" aria-label="Close settings">&times;</button>
+        </div>
+      </div>
+
+      <div class="settings-scroll">
+        <!-- Model Selector -->
+        <div class="setting-group">
+          <div class="setting-row">
+            <label class="setting-label" for="model-select">Model</label>
+            <button type="button" class="icon-btn sm" id="sync-models-btn" title="Fetch live available models from your Gemini API key">Sync API</button>
+          </div>
+          <select id="model-select" class="studio-select">
+            <optgroup label="Gemini 4 (Frontier)">
+              <option value="gemini-4-carbon" data-limit="2097152">Gemini 4 Carbon (2M)</option>
+              <option value="gemini-4-neon" data-limit="1048576" selected>Gemini 4 Neon (1M)</option>
+              <option value="gemini-4-hydrogen" data-limit="1048576">Gemini 4 Hydrogen (1M)</option>
+              <option value="gemini-4-argon" data-limit="1048576">Gemini 4 Argon (1M)</option>
+            </optgroup>
+            <optgroup label="Gemini 3">
+              <option value="gemini-3.8-flash" data-limit="1048576">Gemini 3.8 Flash (1M)</option>
+              <option value="gemini-3.7-flash" data-limit="1048576">Gemini 3.7 Flash (1M)</option>
+              <option value="gemini-3.6-flash" data-limit="1048576">Gemini 3.6 Flash (1M)</option>
+              <option value="gemini-3.5-flash-lite" data-limit="1048576">Gemini 3.5 Flash-Lite (1M)</option>
+              <option value="gemini-3.1-pro-preview" data-limit="2097152">Gemini 3.1 Pro Preview (2M)</option>
+              <option value="gemini-3-pro-preview" data-limit="2097152">Gemini 3 Pro Preview (2M)</option>
+              <option value="gemini-3-pro-image" data-limit="1048576">Gemini 3 Pro Image</option>
+            </optgroup>
+            <optgroup label="Latest Aliases">
+              <option value="gemini-pro-latest" data-limit="2097152">Gemini Pro Latest</option>
+              <option value="gemini-flash-latest" data-limit="1048576">Gemini Flash Latest</option>
+            </optgroup>
+            <optgroup label="Gemma 4 (Open Models)">
+              <option value="gemma-4-31b-it" data-limit="131072">Gemma 4 31B IT (128k)</option>
+              <option value="gemma-4-26b-a4b-it" data-limit="131072">Gemma 4 26B A4B IT (128k)</option>
+            </optgroup>
+            <optgroup label="Gemini 2.5 (Legacy / Stable)">
+              <option value="gemini-2.5-pro" data-limit="2097152">Gemini 2.5 Pro (2M)</option>
+              <option value="gemini-2.5-flash" data-limit="1048576">Gemini 2.5 Flash (1M)</option>
+              <option value="gemini-2.5-flash-lite" data-limit="1048576">Gemini 2.5 Flash-Lite (1M)</option>
+            </optgroup>
+          </select>
+        </div>
+
+        <!-- Token Count Meter -->
+        <div class="setting-group">
+          <div class="setting-row">
+            <span class="setting-label">Token count</span>
+            <span class="token-ratio" id="token-ratio">0 / 1,048,576</span>
+          </div>
+          <div class="token-bar-track">
+            <div class="token-bar-fill" id="token-bar-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <!-- Temperature -->
+        <div class="setting-group">
+          <div class="setting-row">
+            <label class="setting-label" for="temp-slider">Temperature</label>
+            <span class="setting-val" id="temp-val">1.0</span>
+          </div>
+          <input type="range" id="temp-slider" min="0" max="2" step="0.05" value="1" />
+        </div>
+
+        <!-- Thinking (matches Google AI Studio: Thinking Level for Gemini 3/4, Budget for Gemini 2.5) -->
+        <div class="setting-group card-group" id="thinking-card">
+          <div class="setting-row">
+            <span class="setting-group-title">Thinking</span>
+            <span class="thinking-mode-chip" id="thinking-mode-chip">Level</span>
+          </div>
+
+          <!-- Gemini 3 / 4 / Gemma 4: Thinking Level -->
+          <div class="sub-setting" id="thinking-level-wrap">
+            <div class="setting-row">
+              <label class="sub-label" for="thinking-level-select">Thinking level</label>
+              <select id="thinking-level-select" class="compact-select">
+                <option value="minimal">Minimal</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high" selected>High</option>
+                <option value="xhigh">Extra High</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Gemini 2.5: Dynamic / Set Thinking Budget -->
+          <div class="sub-setting" id="thinking-budget-wrap" hidden>
+            <div class="setting-row">
+              <label class="sub-label" for="thinking-budget-toggle">Set thinking budget</label>
+              <label class="switch">
+                <input type="checkbox" id="thinking-budget-toggle" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="sub-setting" id="thinking-budget-slider-wrap" hidden>
+              <div class="setting-row">
+                <span class="sub-label">Budget tokens (0 = off)</span>
+                <span class="setting-val" id="thinking-budget-val">4096</span>
+              </div>
+              <input type="range" id="thinking-budget-slider" min="0" max="24576" step="512" value="4096" />
+            </div>
+            <p class="setting-desc" id="thinking-dynamic-hint">Dynamic thinking active (<code>-1</code>): model decides budget automatically.</p>
+          </div>
+
+          <!-- Show/include thought summaries -->
+          <div class="setting-row">
+            <label class="sub-label" for="include-thoughts-toggle">Include thoughts</label>
+            <label class="switch">
+              <input type="checkbox" id="include-thoughts-toggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Tools -->
+        <div class="setting-group card-group">
+          <div class="setting-group-title">Tools</div>
+          <div class="setting-row">
+            <label class="sub-label" for="tool-structured">Structured output (JSON)</label>
+            <label class="switch">
+              <input type="checkbox" id="tool-structured" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <label class="sub-label" for="tool-code-exec">Code execution</label>
+            <label class="switch">
+              <input type="checkbox" id="tool-code-exec" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <label class="sub-label" for="tool-grounding">Grounding with Google Search</label>
+            <label class="switch">
+              <input type="checkbox" id="tool-grounding" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Advanced Sampling -->
+        <div class="setting-group card-group">
+          <div class="setting-group-title">Advanced settings</div>
+          <div class="setting-row">
+            <label class="sub-label" for="top-p-slider">Top P</label>
+            <span class="setting-val" id="top-p-val">0.95</span>
+          </div>
+          <input type="range" id="top-p-slider" min="0" max="1" step="0.01" value="0.95" />
+
+          <div class="setting-row mt-8">
+            <label class="sub-label" for="max-output-input">Output length</label>
+            <input type="number" id="max-output-input" class="compact-num" value="8192" min="64" max="65536" step="256" />
+          </div>
+        </div>
+
+        <!-- Lag-Free Engine Controls -->
+        <div class="setting-group card-group">
+          <div class="setting-group-title">Lag-Free Engine</div>
+          <div class="setting-row">
+            <label class="sub-label" for="perf-hud-toggle">Show FPS / DOM HUD</label>
+            <label class="switch">
+              <input type="checkbox" id="perf-hud-toggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <label class="sub-label" for="chunk-size-select">Mega-message chunking</label>
+            <select id="chunk-size-select" class="compact-select">
+              <option value="2400" selected>2.4 KB blocks</option>
+              <option value="4800">4.8 KB blocks</option>
+              <option value="12000">12 KB blocks</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label class="sub-label" for="overscan-slider">Viewport overscan</label>
+            <span class="setting-val" id="overscan-val">600px</span>
+          </div>
+          <input type="range" id="overscan-slider" min="200" max="1600" step="100" value="600" />
+        </div>
+
+        <!-- Optional Real Gemini API Key (BYOK) -->
+        <div class="setting-group card-group">
+          <div class="setting-group-title">API Connection (Optional)</div>
+          <p class="setting-desc">Leave blank to use the built-in zero-latency simulator, or paste a Gemini API key to stream real responses.</p>
+          <input
+            type="password"
+            id="api-key-input"
+            class="studio-input"
+            placeholder="AIza... (stored locally only)"
+            autocomplete="off"
+          />
+        </div>
+      </div>
+    </aside>
+
+    <!-- Mobile Drawer Backdrop -->
+    <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  </div>
+
+  <!-- Get Code Modal -->
+  <div class="modal-backdrop" id="code-modal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="code-modal-title">
+      <div class="modal-header">
+        <h3 id="code-modal-title">Get code</h3>
+        <button class="icon-btn sm" id="close-code-modal" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="tab-btn active" data-code-tab="js">JavaScript</button>
+        <button class="tab-btn" data-code-tab="python">Python</button>
+        <button class="tab-btn" data-code-tab="curl">cURL</button>
+      </div>
+      <pre class="modal-code"><code id="code-modal-output"></code></pre>
+      <div class="modal-footer">
+        <button class="toolbar-btn" id="copy-code-btn">Copy snippet</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Google Drive Modal -->
+  <div class="modal-backdrop" id="drive-modal" hidden>
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="drive-modal-title">
+      <div class="modal-header">
+        <div class="drive-modal-heading">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+            <path d="M8.5 3.5H15.5L22 14.8L18.5 20.5H5.5L2 14.8L8.5 3.5Z" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M8.5 3.5L15 14.8H22M2 14.8H15L11.75 20.5" stroke="var(--accent)" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+          <h3 id="drive-modal-title">Google Drive Sync</h3>
+          <span class="drive-status-badge" id="drive-status-badge">Disconnected</span>
+        </div>
+        <button class="icon-btn sm" id="close-drive-modal" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="drive-modal-body">
+        <div class="drive-warning" id="drive-origin-warning" hidden>
+          <strong>Serve over HTTP/HTTPS to link Google Drive:</strong> Google OAuth does not allow <code>file://</code> pages. Run <code>python -m http.server 8000 --directory .\ai-studio-turbo</code> and open <code>http://localhost:8000</code>.
+        </div>
+
+        <!-- Connection & OAuth Client ID -->
+        <div class="drive-card">
+          <div class="drive-connect-row">
+            <div class="drive-account-info">
+              <strong id="drive-account-name">Not linked to Google Drive</strong>
+              <span id="drive-account-sub">Saves prompts to a "Google AI Studio" folder in your Drive.</span>
+            </div>
+            <div class="drive-connect-actions">
+              <button class="run-btn sm" id="drive-connect-btn" type="button">Connect Drive</button>
+              <button class="toolbar-btn" id="drive-disconnect-btn" type="button" hidden>Disconnect</button>
+            </div>
+          </div>
+
+          <div class="drive-config-grid">
+            <label class="setting-label" for="drive-client-id-input">Google OAuth Client ID</label>
+            <input
+              type="text"
+              id="drive-client-id-input"
+              class="studio-input"
+              placeholder="1234567890-xxxx.apps.googleusercontent.com"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="setting-row">
+              <label class="sub-label" for="drive-autosync-toggle">Auto-save active prompt to Drive</label>
+              <label class="switch">
+                <input type="checkbox" id="drive-autosync-toggle" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-row">
+              <label class="sub-label" for="drive-readonly-toggle">Allow browsing existing Drive / official AI Studio files (<code>drive.readonly</code>)</label>
+              <label class="switch">
+                <input type="checkbox" id="drive-readonly-toggle" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <details class="drive-setup-guide">
+            <summary>How to get a free OAuth Client ID (takes ~2 min)</summary>
+            <ol>
+              <li>Open <strong>Google Cloud Console</strong> → Create/select a project → enable <strong>Google Drive API</strong>.</li>
+              <li>Go to <strong>Google Auth Platform / OAuth consent screen</strong> → add your Google account as a Test User.</li>
+              <li>Create an <strong>OAuth Client ID</strong> (type: <em>Web application</em>) and add your origin (e.g. <code id="drive-current-origin">http://localhost:8000</code>) to <strong>Authorized JavaScript origins</strong>.</li>
+              <li>Paste the Client ID above and click <strong>Connect Drive</strong>.</li>
+            </ol>
+          </details>
+        </div>
+
+        <!-- Quick Actions: Save to Drive + Local JSON Fallback -->
+        <div class="drive-toolbar">
+          <button class="toolbar-btn primary-outline" id="drive-save-now-btn" type="button" disabled>Save current prompt to Drive</button>
+          <button class="toolbar-btn" id="drive-refresh-btn" type="button" disabled>Refresh list</button>
+          <span class="drive-toolbar-spacer"></span>
+          <button class="toolbar-btn" id="export-json-btn" type="button" title="Download prompt JSON">Export JSON</button>
+          <label class="toolbar-btn" title="Import .json or official Google AI Studio Drive prompt file">
+            <input type="file" id="import-json-input" hidden accept=".json,application/json" />
+            <span>Import JSON</span>
+          </label>
+        </div>
+
+        <!-- Drive Files Browser -->
+        <div class="drive-files-section">
+          <div class="drive-files-header">
+            <span class="nav-section-label">Google AI Studio Folder in Drive</span>
+            <input type="text" id="drive-filter-input" class="compact-search" placeholder="Filter Drive files..." />
+          </div>
+          <div class="drive-files-list" id="drive-files-list">
+            <div class="drive-empty-msg">Connect Google Drive to browse, open, or attach prompts &amp; documents.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+</body>
+</html>

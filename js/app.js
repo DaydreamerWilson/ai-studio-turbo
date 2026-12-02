@@ -1,0 +1,1504 @@
+/* ==========================================================================
+   js/app.js
+   - Main UI controller for Lag-Free Google AI Studio
+   - Connects Store, VirtualList, Markdown cache, Streaming Engine,
+     Large-Paste Protection, Virtualized Search, Code Modal & FPS Telemetry HUD
+   ========================================================================== */
+(function (global) {
+  "use strict";
+
+  const AIStudio = (global.AIStudio = global.AIStudio || {});
+  const { Markdown, VirtualList, StudioStore, Engine, GoogleDriveClient, DriveFormat } = AIStudio;
+
+  const $ = (id) => document.getElementById(id);
+
+  function formatCompactNumber(n) {
+    if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + "M";
+    if (n >= 1_000) return (n / 1_000).toFixed(1) + "k";
+    return String(n);
+  }
+
+  function showToast(msg) {
+    const container = $("toast-container");
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    container.appendChild(el);
+    setTimeout(() => el.remove(), 2600);
+  }
+
+  async function boot() {
+    const store = new StudioStore();
+    await store.init();
+
+    // Runtime UI state
+    let virtualBlocks = [];
+    let pendingAttachments = []; // { id, name, text, tokens }
+    let activeAbort = null;
+    let isStreaming = false;
+    let searchMatches = []; // indices in virtualBlocks
+    let searchCursor = -1;
+    let activeSearchKey = null;
+    let activeCodeTab = "js";
+
+    // DOM References
+    const shell = $("studio-shell");
+    const viewport = $("virtual-viewport");
+    const spacer = $("virtual-spacer");
+    const layer = $("virtual-items-layer");
+    const emptyState = $("empty-state");
+    const jumpControls = $("jump-controls");
+    const sessionListEl = $("session-list");
+    const titleInput = $("prompt-title-input");
+    const sysToggleBtn = $("sys-toggle-btn");
+    const sysBody = $("sys-body");
+    const sysPreview = $("sys-preview");
+    const sysInput = $("system-instruction-input");
+    const promptInput = $("prompt-input");
+    const runBtn = $("run-btn");
+    const runBtnLabel = $("run-btn-label");
+    const draftTokensEl = $("draft-tokens");
+    const attachStrip = $("attachment-strip");
+    const scrollPosEl = $("scroll-position-indicator");
+
+    // Settings controls
+    const modelSelect = $("model-select");
+    const tokenRatioEl = $("token-ratio");
+    const tokenBarFill = $("token-bar-fill");
+    const tempSlider = $("temp-slider");
+    const tempVal = $("temp-val");
+    const topPSlider = $("top-p-slider");
+    const topPVal = $("top-p-val");
+    const maxOutputInput = $("max-output-input");
+    const thinkingModeChip = $("thinking-mode-chip");
+    const thinkingLevelWrap = $("thinking-level-wrap");
+    const thinkingLevelSelect = $("thinking-level-select");
+    const thinkingBudgetWrap = $("thinking-budget-wrap");
+    const thinkingBudgetToggle = $("thinking-budget-toggle");
+    const thinkingBudgetSliderWrap = $("thinking-budget-slider-wrap");
+    const thinkingBudgetSlider = $("thinking-budget-slider");
+    const thinkingBudgetVal = $("thinking-budget-val");
+    const thinkingDynamicHint = $("thinking-dynamic-hint");
+    const includeThoughtsToggle = $("include-thoughts-toggle");
+    const toolStructured = $("tool-structured");
+    const toolCodeExec = $("tool-code-exec");
+    const toolGrounding = $("tool-grounding");
+    const perfHudToggle = $("perf-hud-toggle");
+    const chunkSizeSelect = $("chunk-size-select");
+    const overscanSlider = $("overscan-slider");
+    const overscanVal = $("overscan-val");
+    const apiKeyInput = $("api-key-input");
+    const engineModePill = $("engine-mode-pill");
+
+    // HUD elements
+    const perfHud = $("perf-hud");
+    const hudFps = $("hud-fps");
+    const fpsDot = $("fps-dot");
+    const hudMounted = $("hud-mounted");
+    const hudTotalBlocks = $("hud-total-blocks");
+    const hudTokens = $("hud-tokens");
+
+    // Search drawer
+    const searchDrawer = $("search-drawer");
+    const searchInput = $("search-input");
+    const searchCount = $("search-count");
+
+    /* ----------------------------------------------------------------------
+       Virtual List Renderer
+       ---------------------------------------------------------------------- */
+    function estimateBlockHeight(block) {
+      if (block.turn.collapsed) return 46;
+      if (block.turn.editing) return 150;
+      const chars = (block.text || "").length;
+      const lines = Math.max(1, Math.ceil(chars / 82));
+      const base = block.isHead ? (block.turn.role === "user" ? 22 : 42) : 10;
+      const thoughtExtra = block.isHead && block.turn.thought && block.turn.thoughtExpanded ? 120 : 0;
+      return Math.min(2000, base + thoughtExtra + lines * 20);
+    }
+
+    function buildTurnCardInnerHtml(block) {
+      const { turn, chunkIndex, chunkCount, isHead, isTail } = block;
+      const isUser = turn.role === "user";
+
+      let html = "";
+
+      if (isHead && isUser) {
+        const chunkBadge =
+          chunkCount > 1
+            ? `<span class="chunk-pill" title="Auto-chunked for 60 FPS virtualization">${chunkCount} slices</span>`
+            : "";
+
+        html += `
+          <div class="user-floating-bar">
+            <span class="turn-meta">${formatCompactNumber(turn.tokens)} tok</span>
+            ${chunkBadge}
+            <button type="button" class="turn-action-btn" data-action="copy" data-turn-id="${turn.id}">Copy</button>
+            <button type="button" class="turn-action-btn" data-action="edit" data-turn-id="${turn.id}">Edit</button>
+            <button type="button" class="turn-action-btn" data-action="rerun" data-turn-id="${turn.id}">Rerun</button>
+            <button type="button" class="turn-action-btn" data-action="collapse" data-turn-id="${turn.id}">${turn.collapsed ? "Expand" : "Collapse"}</button>
+            <button type="button" class="turn-action-btn danger" data-action="delete" data-turn-id="${turn.id}">Delete</button>
+          </div>
+        `;
+      } else if (isHead && !isUser) {
+        const chunkBadge =
+          chunkCount > 1
+            ? `<span class="chunk-pill" title="Auto-chunked for 60 FPS virtualization">${chunkCount} slices</span>`
+            : "";
+
+        const thoughtBtn = turn.thought
+          ? `<button type="button" class="thought-inline-btn" data-action="toggle-thought" data-turn-id="${turn.id}" title="Toggle thinking trace">
+               <span>Thoughts (${formatCompactNumber(Markdown.estimateTokensFast(turn.thought))} tok)</span>
+               <span>${turn.thoughtExpanded ? "&#9662;" : "&#9656;"}</span>
+             </button>`
+          : "";
+
+        html += `
+          <div class="turn-header">
+            <div class="turn-role-group">
+              <span class="role-dot model"></span>
+              <span class="role-name">Gemini</span>
+              ${thoughtBtn}
+              <span class="turn-meta">${formatCompactNumber(turn.tokens)} tok</span>
+              ${chunkBadge}
+            </div>
+            <div class="turn-actions">
+              <button type="button" class="turn-action-btn" data-action="copy" data-turn-id="${turn.id}">Copy</button>
+              <button type="button" class="turn-action-btn" data-action="edit" data-turn-id="${turn.id}">Edit</button>
+              <button type="button" class="turn-action-btn" data-action="collapse" data-turn-id="${turn.id}">${turn.collapsed ? "Expand" : "Collapse"}</button>
+              <button type="button" class="turn-action-btn danger" data-action="delete" data-turn-id="${turn.id}">Delete</button>
+            </div>
+          </div>
+        `;
+      }
+
+      if (turn.collapsed) {
+        const preview = Markdown.escapeHtml((turn.content || "").replace(/\s+/g, " ").slice(0, 140));
+        html += `<div class="collapsed-preview">Collapsed (${formatCompactNumber(turn.tokens)} tok) — ${preview}…</div>`;
+        return html;
+      }
+
+      if (turn.editing && isHead) {
+        html += `
+          <textarea class="turn-edit-area" data-edit-area="${turn.id}">${Markdown.escapeHtml(turn.content)}</textarea>
+          <div class="turn-edit-controls">
+            <button type="button" class="toolbar-btn" data-action="save-edit" data-turn-id="${turn.id}">Save</button>
+            <button type="button" class="toolbar-btn" data-action="cancel-edit" data-turn-id="${turn.id}">Cancel</button>
+          </div>
+        `;
+        return html;
+      }
+
+      if (isHead && !isUser && turn.thought && turn.thoughtExpanded) {
+        html += `<div class="thought-drawer">${Markdown.escapeHtml(turn.thought)}</div>`;
+      }
+
+      const cacheKey = turn.streaming ? null : `${turn.id}:v${turn.version}:c${chunkIndex}`;
+      const rendered = Markdown.render(block.text, cacheKey);
+      const cursor = turn.streaming && isTail ? '<span class="streaming-cursor"></span>' : "";
+      html += `<div class="md-body">${rendered}${cursor}</div>`;
+
+      return html;
+    }
+
+    function renderVirtualBlock(block) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "v-item";
+      if (!block.isHead) wrapper.classList.add("chunk-continuation");
+      if (block.isTail && block.chunkCount > 1) wrapper.classList.add("chunk-last");
+
+      const card = document.createElement("article");
+      card.className = `turn-card role-${block.turn.role}`;
+      if (block.turn.editing) card.classList.add("is-editing");
+      if (block.chunkCount > 1) {
+        if (block.isHead) card.classList.add("is-chunk-head");
+        else if (block.isTail) card.classList.add("is-chunk-tail");
+        else card.classList.add("is-chunk-mid");
+      }
+      if (activeSearchKey && activeSearchKey === block.key) {
+        card.classList.add("search-hit");
+      }
+
+      card.innerHTML = buildTurnCardInnerHtml(block);
+      wrapper.appendChild(card);
+      return wrapper;
+    }
+
+    function updateVirtualBlockInPlace(el, block) {
+      const card = el.firstElementChild;
+      if (!card) return;
+      card.innerHTML = buildTurnCardInnerHtml(block);
+    }
+
+    const vList = new VirtualList({
+      viewport,
+      spacer,
+      layer,
+      overscanPx: store.settings.overscanPx,
+      estimateHeight: estimateBlockHeight,
+      renderItem: renderVirtualBlock,
+      updateItem: updateVirtualBlockInPlace,
+      onVisibleChange: ({ start, end, mountedCount, totalCount }) => {
+        hudMounted.textContent = String(mountedCount);
+        hudTotalBlocks.textContent = String(totalCount);
+
+        const session = store.getActiveSession();
+        const totalTurns = session ? session.turns.length : 0;
+        if (totalCount > 0 && virtualBlocks[end]) {
+          const curTurn = virtualBlocks[end].turnIndex + 1;
+          scrollPosEl.textContent = `Turn ${curTurn} / ${totalTurns} (${totalCount.toLocaleString()} blocks)`;
+        } else {
+          scrollPosEl.textContent = `Turn 0 / 0`;
+        }
+
+        const showJump = totalCount > 0 && !vList.isNearBottom(160);
+        jumpControls.hidden = !showJump;
+      },
+    });
+
+    /* ----------------------------------------------------------------------
+       Sync UI & State
+       ---------------------------------------------------------------------- */
+    function updateTokenDisplays() {
+      const session = store.getActiveSession();
+      const total = session ? session.totalTokens || 0 : 0;
+      const limit = store.settings.contextLimit || 1048576;
+      const pct = Math.min(100, (total / limit) * 100);
+
+      hudTokens.textContent = formatCompactNumber(total);
+      tokenRatioEl.textContent = `${total.toLocaleString()} / ${limit.toLocaleString()}`;
+      tokenBarFill.style.width = `${pct.toFixed(2)}%`;
+      tokenBarFill.classList.toggle("high", pct >= 70 && pct < 92);
+      tokenBarFill.classList.toggle("critical", pct >= 92);
+    }
+
+    function updateDraftTokens() {
+      let tok = Markdown.estimateTokensFast(promptInput.value);
+      for (const a of pendingAttachments) tok += a.tokens;
+      draftTokensEl.textContent = `${formatCompactNumber(tok)} tok`;
+    }
+
+    function renderSessionList() {
+      const activeId = store.activeSessionId;
+      sessionListEl.innerHTML = store.sessions
+        .map((s) => {
+          const activeClass = s.id === activeId ? "active" : "";
+          const title = Markdown.escapeHtml(s.title || "Untitled prompt");
+          const driveDot = s.driveFileId
+            ? '<span class="session-drive-dot" title="Linked to Google Drive"></span>'
+            : "";
+          const sub = `${driveDot}${s.turns.length} turns · ${formatCompactNumber(s.totalTokens || 0)} tok`;
+          return `
+            <li class="session-item ${activeClass}" data-session-id="${s.id}">
+              <div class="session-item-meta">
+                <div class="session-item-title">${title}</div>
+                <div class="session-item-sub">${sub}</div>
+              </div>
+              <button type="button" class="session-del-btn" data-del-session="${s.id}" title="Delete prompt">&times;</button>
+            </li>
+          `;
+        })
+        .join("");
+    }
+
+    function syncWorkspace(opts = {}) {
+      const session = store.getActiveSession();
+      titleInput.value = session.title || "Untitled prompt";
+      sysInput.value = session.systemInstruction || "";
+      sysPreview.textContent = session.systemInstruction
+        ? session.systemInstruction.replace(/\s+/g, " ").slice(0, 90)
+        : "Optional tone and style instructions for the model";
+
+      virtualBlocks = store.buildVirtualBlocks(session);
+
+      const isEmpty = virtualBlocks.length === 0;
+      emptyState.hidden = !isEmpty;
+      spacer.hidden = isEmpty;
+
+      vList.setItems(virtualBlocks, opts);
+      updateTokenDisplays();
+      renderSessionList();
+    }
+
+    function syncSettingsUI() {
+      const s = store.settings;
+      document.documentElement.setAttribute("data-theme", s.theme);
+      $("theme-toggle-label").textContent = s.theme === "dark" ? "Light mode" : "Dark mode";
+      const themeMeta = $("meta-theme-color");
+      if (themeMeta) {
+        themeMeta.setAttribute("content", s.theme === "dark" ? "#131314" : "#f8fafd");
+      }
+
+      if (!Array.from(modelSelect.options).some((o) => o.value === s.model)) {
+        const opt = document.createElement("option");
+        opt.value = s.model;
+        opt.dataset.limit = String(s.contextLimit || 1048576);
+        opt.textContent = s.model;
+        modelSelect.prepend(opt);
+      }
+      modelSelect.value = s.model;
+      tempSlider.value = String(s.temperature);
+      tempVal.textContent = Number(s.temperature).toFixed(2);
+      topPSlider.value = String(s.topP);
+      topPVal.textContent = Number(s.topP).toFixed(2);
+      maxOutputInput.value = String(s.maxOutputTokens);
+
+      const budgetMode = Engine.usesThinkingBudget(s.model);
+      thinkingModeChip.textContent = budgetMode ? "Budget (2.5)" : "Level";
+      thinkingLevelWrap.hidden = budgetMode;
+      thinkingBudgetWrap.hidden = !budgetMode;
+      thinkingLevelSelect.value = s.thinkingLevel || "high";
+      thinkingBudgetToggle.checked = Boolean(s.setThinkingBudget);
+      thinkingBudgetSliderWrap.hidden = !s.setThinkingBudget;
+      thinkingDynamicHint.hidden = Boolean(s.setThinkingBudget);
+      thinkingBudgetSlider.value = String(s.thinkingBudget);
+      thinkingBudgetVal.textContent = s.thinkingBudget === 0 ? "0 (Off)" : String(s.thinkingBudget);
+      includeThoughtsToggle.checked = Boolean(s.includeThoughts);
+      toolStructured.checked = s.structuredOutput;
+      toolCodeExec.checked = s.codeExecution;
+      toolGrounding.checked = s.grounding;
+      perfHudToggle.checked = s.showPerfHud;
+      perfHud.hidden = !s.showPerfHud;
+      chunkSizeSelect.value = String(s.chunkSize);
+      overscanSlider.value = String(s.overscanPx);
+      overscanVal.textContent = `${s.overscanPx}px`;
+      apiKeyInput.value = s.apiKey || "";
+
+      const hasKey = Boolean((s.apiKey || "").trim());
+      engineModePill.textContent = hasKey ? "Live Gemini API" : "Local Simulator";
+      engineModePill.classList.toggle("live", hasKey);
+      updateTokenDisplays();
+    }
+
+    /* ----------------------------------------------------------------------
+       Attachments & Large Paste Protection
+       ---------------------------------------------------------------------- */
+    function renderAttachments() {
+      if (pendingAttachments.length === 0) {
+        attachStrip.hidden = true;
+        attachStrip.innerHTML = "";
+        updateDraftTokens();
+        return;
+      }
+      attachStrip.hidden = false;
+      attachStrip.innerHTML = pendingAttachments
+        .map(
+          (a) => `
+          <span class="attach-chip">
+            <span>${Markdown.escapeHtml(a.name)} (${formatCompactNumber(a.tokens)} tok)</span>
+            <button type="button" data-remove-attach="${a.id}" aria-label="Remove">&times;</button>
+          </span>
+        `
+        )
+        .join("");
+      updateDraftTokens();
+    }
+
+    promptInput.addEventListener("paste", (e) => {
+      const text = e.clipboardData?.getData("text/plain") || "";
+      if (text.length > 25000) {
+        e.preventDefault();
+        const kb = (text.length / 1024).toFixed(1);
+        pendingAttachments.push({
+          id: "att_" + Math.random().toString(36).slice(2, 8),
+          name: `Pasted text (${kb} KB)`,
+          text,
+          tokens: Markdown.estimateTokensFast(text),
+        });
+        renderAttachments();
+        showToast(`Large paste (${kb} KB) attached without freezing editor`);
+      }
+    });
+
+    $("file-attach-input").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      for (const file of files) {
+        const text = await file.text();
+        pendingAttachments.push({
+          id: "att_" + Math.random().toString(36).slice(2, 8),
+          name: file.name,
+          text: `\`\`\`\n// File: ${file.name}\n${text}\n\`\`\``,
+          tokens: Markdown.estimateTokensFast(text),
+        });
+      }
+      e.target.value = "";
+      renderAttachments();
+    });
+
+    attachStrip.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-attach]");
+      if (!btn) return;
+      const id = btn.dataset.removeAttach;
+      pendingAttachments = pendingAttachments.filter((a) => a.id !== id);
+      renderAttachments();
+    });
+
+    /* ----------------------------------------------------------------------
+       Prompt Submission & RAF-Coalesced Streaming
+       ---------------------------------------------------------------------- */
+    function setStreamingUI(active) {
+      isStreaming = active;
+      runBtn.classList.toggle("stop", active);
+      runBtnLabel.textContent = active ? "Stop" : "Run";
+    }
+
+    async function runGeneration(skipAddingUserTurn = false) {
+      if (isStreaming) {
+        activeAbort?.abort();
+        return;
+      }
+
+      if (!skipAddingUserTurn) {
+        const parts = [];
+        if (promptInput.value.trim()) parts.push(promptInput.value.trim());
+        for (const a of pendingAttachments) parts.push(a.text);
+        const fullPrompt = parts.join("\n\n");
+        if (!fullPrompt) return;
+
+        store.addTurn("user", fullPrompt);
+        promptInput.value = "";
+        promptInput.style.height = "auto";
+        pendingAttachments = [];
+        renderAttachments();
+      }
+
+      const modelTurn = store.addTurn("model", "", {
+        streaming: true,
+        thoughtExpanded: false,
+        skipSave: true,
+      });
+
+      syncWorkspace({ scrollToBottom: true });
+
+      const streamBlockIdx = virtualBlocks.length - 1;
+      activeAbort = new AbortController();
+      setStreamingUI(true);
+
+      let pendingFrame = null;
+      let latestPayload = null;
+
+      const flushFrame = () => {
+        pendingFrame = null;
+        if (!latestPayload) return;
+        store.updateTurnContent(modelTurn, latestPayload.content, latestPayload.thought);
+        if (virtualBlocks[streamBlockIdx]) {
+          virtualBlocks[streamBlockIdx].text = modelTurn.content;
+          vList.refreshItem(streamBlockIdx);
+        }
+        updateTokenDisplays();
+      };
+
+      try {
+        await Engine.streamResponse({
+          session: store.getActiveSession(),
+          settings: store.settings,
+          signal: activeAbort.signal,
+          onUpdate: (payload) => {
+            latestPayload = payload;
+            if (!pendingFrame) {
+              pendingFrame = requestAnimationFrame(flushFrame);
+            }
+          },
+        });
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          const errMsg = `\n\n> **Error**: ${err.message || "Request failed."}`;
+          latestPayload = {
+            thought: modelTurn.thought,
+            content: (modelTurn.content || "") + errMsg,
+          };
+        }
+      } finally {
+        if (pendingFrame) cancelAnimationFrame(pendingFrame);
+        if (latestPayload) {
+          store.updateTurnContent(modelTurn, latestPayload.content, latestPayload.thought);
+        }
+        modelTurn.streaming = false;
+        setStreamingUI(false);
+        activeAbort = null;
+        store.scheduleSave(store.getActiveSession());
+        syncWorkspace({ preserveStickiness: true });
+      }
+    }
+
+    /* ----------------------------------------------------------------------
+       Stress Test Injection
+       ---------------------------------------------------------------------- */
+    function runStressTest(mode) {
+      if (isStreaming) activeAbort?.abort();
+      const t0 = performance.now();
+      const generated = Engine.generateStressTurns(mode);
+      store.addTurnsBatch(generated);
+      syncWorkspace({ scrollToBottom: true });
+      const elapsed = (performance.now() - t0).toFixed(1);
+      const session = store.getActiveSession();
+      showToast(
+        `Injected ${generated.length.toLocaleString()} turns in ${elapsed}ms — Total: ${formatCompactNumber(
+          session.totalTokens
+        )} tok (${virtualBlocks.length.toLocaleString()} virtual blocks)`
+      );
+    }
+
+    /* ----------------------------------------------------------------------
+       Delegated Click Handlers (Zero Per-Row Listener Overhead)
+       ---------------------------------------------------------------------- */
+    layer.addEventListener("click", (e) => {
+      // Copy code block inside markdown
+      const copyCodeBtn = e.target.closest("[data-copy-code]");
+      if (copyCodeBtn) {
+        const codeEl = copyCodeBtn.closest(".code-block")?.querySelector("pre code");
+        if (codeEl) {
+          navigator.clipboard?.writeText(codeEl.textContent || "");
+          copyCodeBtn.textContent = "Copied!";
+          setTimeout(() => (copyCodeBtn.textContent = "Copy"), 1200);
+        }
+        return;
+      }
+
+      const actionBtn = e.target.closest("[data-action]");
+      if (!actionBtn) return;
+
+      const action = actionBtn.dataset.action;
+      const turnId = actionBtn.dataset.turnId;
+      const session = store.getActiveSession();
+      const turn = session.turns.find((t) => t.id === turnId);
+      if (!turn) return;
+
+      if (action === "copy") {
+        navigator.clipboard?.writeText(turn.content || "");
+        showToast("Turn copied to clipboard");
+      } else if (action === "collapse") {
+        turn.collapsed = !turn.collapsed;
+        syncWorkspace();
+      } else if (action === "toggle-thought") {
+        turn.thoughtExpanded = !turn.thoughtExpanded;
+        syncWorkspace();
+      } else if (action === "edit") {
+        turn.editing = true;
+        turn.collapsed = false;
+        syncWorkspace();
+      } else if (action === "cancel-edit") {
+        turn.editing = false;
+        syncWorkspace();
+      } else if (action === "save-edit") {
+        const area = layer.querySelector(`[data-edit-area="${turnId}"]`);
+        if (area) {
+          store.updateTurnContent(turn, area.value);
+        }
+        turn.editing = false;
+        syncWorkspace();
+      } else if (action === "delete") {
+        store.deleteTurn(turnId);
+        syncWorkspace();
+      } else if (action === "rerun") {
+        store.truncateAfterTurn(turnId);
+        syncWorkspace();
+        runGeneration(true);
+      }
+    });
+
+    /* ----------------------------------------------------------------------
+       Instant Non-Blocking Search across Virtual Blocks
+       ---------------------------------------------------------------------- */
+    function runSearch(query) {
+      const q = query.trim().toLowerCase();
+      searchMatches = [];
+      searchCursor = -1;
+      activeSearchKey = null;
+
+      if (!q) {
+        searchCount.textContent = "0 matches";
+        vList.render();
+        return;
+      }
+
+      for (let i = 0; i < virtualBlocks.length; i++) {
+        if ((virtualBlocks[i].text || "").toLowerCase().includes(q)) {
+          searchMatches.push(i);
+        }
+      }
+
+      if (searchMatches.length > 0) {
+        searchCursor = 0;
+        jumpToSearchMatch(0);
+      } else {
+        searchCount.textContent = "0 matches";
+        vList.render();
+      }
+    }
+
+    function jumpToSearchMatch(cursorIdx) {
+      if (searchMatches.length === 0) return;
+      searchCursor = (cursorIdx + searchMatches.length) % searchMatches.length;
+      const blockIdx = searchMatches[searchCursor];
+      activeSearchKey = virtualBlocks[blockIdx].key;
+      searchCount.textContent = `${searchCursor + 1} / ${searchMatches.length}`;
+      vList.scrollToIndex(blockIdx, "center");
+
+      // Refresh highlight class on mounted nodes
+      for (const [key, entry] of vList.mounted.entries()) {
+        entry.el.firstElementChild?.classList.toggle("search-hit", key === activeSearchKey);
+      }
+    }
+
+    /* ----------------------------------------------------------------------
+       Get Code Modal
+       ---------------------------------------------------------------------- */
+    function buildCodeSnippet(lang) {
+      const session = store.getActiveSession();
+      const s = store.settings;
+      const tc = Engine.buildThinkingConfig(s);
+      const lastUser = [...session.turns].reverse().find((t) => t.role === "user");
+      const samplePrompt = (lastUser?.content || "Explain virtualized rendering in 3 bullet points.").slice(0, 180);
+
+      if (lang === "python") {
+        const pyThinkParts = [];
+        if (tc.thinkingLevel) pyThinkParts.push(`thinking_level=${JSON.stringify(tc.thinkingLevel.toLowerCase())}`);
+        if (tc.thinkingBudget !== undefined) pyThinkParts.push(`thinking_budget=${tc.thinkingBudget}`);
+        if (tc.includeThoughts) pyThinkParts.push(`include_thoughts=True`);
+
+        return `from google import genai
+from google.genai import types
+
+client = genai.Client()
+
+response = client.models.generate_content_stream(
+    model="${s.model}",
+    contents=${JSON.stringify(samplePrompt)},
+    config=types.GenerateContentConfig(
+        temperature=${s.temperature},
+        top_p=${s.topP},
+        max_output_tokens=${s.maxOutputTokens},
+        thinking_config=types.ThinkingConfig(${pyThinkParts.join(", ")}),${
+          session.systemInstruction
+            ? `\n        system_instruction=${JSON.stringify(session.systemInstruction)},`
+            : ""
+        }
+    ),
+)
+
+for chunk in response:
+    print(chunk.text, end="")`;
+      }
+
+      if (lang === "curl") {
+        return `curl "https://generativelanguage.googleapis.com/v1beta/models/${s.model}:streamGenerateContent?alt=sse&key=$GEMINI_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -X POST \\
+  -d '{
+    "contents": [{"role": "user", "parts": [{"text": ${JSON.stringify(samplePrompt)}}]}],
+    "generationConfig": {
+      "temperature": ${s.temperature},
+      "topP": ${s.topP},
+      "maxOutputTokens": ${s.maxOutputTokens},
+      "thinkingConfig": ${JSON.stringify(tc)}
+    }
+  }'`;
+      }
+
+      return `import { GoogleGenAI } from "@google/genai";
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+const response = await ai.models.generateContentStream({
+  model: "${s.model}",
+  contents: ${JSON.stringify(samplePrompt)},
+  config: {
+    temperature: ${s.temperature},
+    topP: ${s.topP},
+    maxOutputTokens: ${s.maxOutputTokens},
+    thinkingConfig: ${JSON.stringify(tc)},${
+      session.systemInstruction
+        ? `\n    systemInstruction: ${JSON.stringify(session.systemInstruction)},`
+        : ""
+    }
+  },
+});
+
+for await (const chunk of response) {
+  process.stdout.write(chunk.text);
+}`;
+    }
+
+    function openCodeModal() {
+      $("code-modal").hidden = false;
+      $("code-modal-output").textContent = buildCodeSnippet(activeCodeTab);
+    }
+
+    /* ----------------------------------------------------------------------
+       Wire Controls & Events
+       ---------------------------------------------------------------------- */
+    runBtn.addEventListener("click", () => runGeneration(false));
+
+    promptInput.addEventListener("input", () => {
+      promptInput.style.height = "auto";
+      promptInput.style.height = Math.min(180, promptInput.scrollHeight) + "px";
+      updateDraftTokens();
+    });
+
+    promptInput.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        runGeneration(false);
+      }
+    });
+
+    // Global keyboard shortcuts
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchDrawer.hidden = false;
+        searchInput.focus();
+        searchInput.select();
+      } else if (e.key === "Escape") {
+        if (!searchDrawer.hidden) {
+          searchDrawer.hidden = true;
+          activeSearchKey = null;
+          vList.render();
+        }
+        $("code-modal").hidden = true;
+        $("drive-modal").hidden = true;
+        closeMobileDrawers();
+      }
+    });
+
+    // Responsive mobile / tablet drawer controller
+    const drawerBackdrop = $("drawer-backdrop");
+    const isPhone = () => window.matchMedia("(max-width: 820px)").matches;
+    const isTabletOrPhone = () => window.matchMedia("(max-width: 1120px)").matches;
+
+    function closeMobileDrawers() {
+      shell.classList.remove("mobile-left-open", "mobile-right-open");
+      if (drawerBackdrop) drawerBackdrop.hidden = true;
+    }
+
+    function openMobileLeft() {
+      shell.classList.remove("mobile-right-open");
+      shell.classList.add("mobile-left-open");
+      if (drawerBackdrop) drawerBackdrop.hidden = false;
+    }
+
+    function openMobileRight() {
+      shell.classList.remove("mobile-left-open");
+      shell.classList.add("mobile-right-open");
+      if (drawerBackdrop) drawerBackdrop.hidden = false;
+    }
+
+    // Sidebar toggles (desktop collapse vs mobile slide-over drawer)
+    $("toggle-left-btn").addEventListener("click", () => {
+      if (isPhone()) {
+        closeMobileDrawers();
+      } else {
+        shell.classList.toggle("left-collapsed");
+      }
+    });
+
+    $("open-left-btn").addEventListener("click", () => {
+      if (isPhone()) {
+        openMobileLeft();
+      } else {
+        shell.classList.remove("left-collapsed");
+      }
+    });
+
+    $("toggle-right-btn").addEventListener("click", () => {
+      if (isTabletOrPhone()) {
+        if (shell.classList.contains("mobile-right-open")) {
+          closeMobileDrawers();
+        } else {
+          openMobileRight();
+        }
+      } else {
+        shell.classList.toggle("right-collapsed");
+      }
+    });
+
+    $("close-right-btn").addEventListener("click", closeMobileDrawers);
+    drawerBackdrop.addEventListener("click", closeMobileDrawers);
+
+    // Handle phone virtual keyboard & dynamic viewport height cleanly
+    function syncVisualViewport() {
+      if (window.visualViewport) {
+        const h = Math.round(window.visualViewport.height);
+        document.documentElement.style.setProperty("--app-height", `${h}px`);
+      }
+      if (!isTabletOrPhone()) {
+        closeMobileDrawers();
+      }
+      vList.render();
+      if (vList.stickyBottom) {
+        viewport.scrollTop = viewport.scrollHeight;
+      }
+    }
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", syncVisualViewport, { passive: true });
+    }
+    window.addEventListener("resize", () => {
+      if (!isTabletOrPhone()) closeMobileDrawers();
+    }, { passive: true });
+    window.addEventListener("orientationchange", () => setTimeout(syncVisualViewport, 120), {
+      passive: true,
+    });
+
+    // Theme toggle
+    $("theme-toggle-btn").addEventListener("click", () => {
+      store.settings.theme = store.settings.theme === "dark" ? "light" : "dark";
+      store.savePrefs();
+      syncSettingsUI();
+    });
+
+    // New prompt & session switching
+    $("new-prompt-btn").addEventListener("click", () => {
+      if (isStreaming) activeAbort?.abort();
+      store.createSession("Untitled prompt");
+      syncWorkspace();
+      updateDriveUI();
+      closeMobileDrawers();
+      promptInput.focus();
+    });
+
+    sessionListEl.addEventListener("click", async (e) => {
+      const delBtn = e.target.closest("[data-del-session]");
+      if (delBtn) {
+        e.stopPropagation();
+        await store.deleteSession(delBtn.dataset.delSession);
+        syncWorkspace();
+        updateDriveUI();
+        return;
+      }
+      const item = e.target.closest("[data-session-id]");
+      if (item) {
+        if (isStreaming) activeAbort?.abort();
+        store.setActiveSession(item.dataset.sessionId);
+        syncWorkspace({ scrollToBottom: true });
+        updateDriveUI();
+        closeMobileDrawers();
+      }
+    });
+
+    // Prompt title & system instructions
+    titleInput.addEventListener("input", () => {
+      const session = store.getActiveSession();
+      session.title = titleInput.value.trim() || "Untitled prompt";
+      store.scheduleSave(session);
+      renderSessionList();
+    });
+
+    sysToggleBtn.addEventListener("click", () => {
+      const expanded = sysToggleBtn.getAttribute("aria-expanded") === "true";
+      sysToggleBtn.setAttribute("aria-expanded", String(!expanded));
+      sysBody.hidden = expanded;
+      if (!expanded) sysInput.focus();
+    });
+
+    sysInput.addEventListener("input", () => {
+      store.setSystemInstruction(sysInput.value);
+      sysPreview.textContent = sysInput.value
+        ? sysInput.value.replace(/\s+/g, " ").slice(0, 90)
+        : "Optional tone and style instructions for the model";
+      updateTokenDisplays();
+    });
+
+    // Top bar actions
+    $("clear-chat-btn").addEventListener("click", () => {
+      if (isStreaming) activeAbort?.abort();
+      store.clearActiveSession();
+      Markdown.clearCache();
+      syncWorkspace();
+      showToast("Conversation cleared");
+    });
+
+    $("search-btn").addEventListener("click", () => {
+      searchDrawer.hidden = !searchDrawer.hidden;
+      if (!searchDrawer.hidden) {
+        searchInput.focus();
+        searchInput.select();
+      }
+    });
+
+    $("search-close-btn").addEventListener("click", () => {
+      searchDrawer.hidden = true;
+      activeSearchKey = null;
+      vList.render();
+    });
+
+    let searchDebounce = null;
+    searchInput.addEventListener("input", () => {
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(() => runSearch(searchInput.value), 120);
+    });
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        jumpToSearchMatch(searchCursor + (e.shiftKey ? -1 : 1));
+      }
+    });
+    $("search-prev-btn").addEventListener("click", () => jumpToSearchMatch(searchCursor - 1));
+    $("search-next-btn").addEventListener("click", () => jumpToSearchMatch(searchCursor + 1));
+
+    // Jump buttons
+    $("jump-top-btn").addEventListener("click", () => vList.scrollToTop());
+    $("jump-bottom-btn").addEventListener("click", () => vList.scrollToBottom());
+
+    // Stress Lab buttons
+    document.querySelectorAll("[data-stress]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeMobileDrawers();
+        runStressTest(btn.dataset.stress);
+      });
+    });
+
+    // Empty-state starter cards
+    document.querySelectorAll(".starter-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        if (card.dataset.stressTrigger) {
+          runStressTest(card.dataset.stressTrigger);
+        } else if (card.dataset.prompt) {
+          promptInput.value = card.dataset.prompt;
+          runGeneration(false);
+        }
+      });
+    });
+
+    // Get Code modal
+    $("get-code-btn").addEventListener("click", openCodeModal);
+    $("close-code-modal").addEventListener("click", () => ($("code-modal").hidden = true));
+    $("code-modal").addEventListener("click", (e) => {
+      if (e.target === $("code-modal")) $("code-modal").hidden = true;
+    });
+    document.querySelectorAll("[data-code-tab]").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        activeCodeTab = tab.dataset.codeTab;
+        document.querySelectorAll("[data-code-tab]").forEach((t) => t.classList.toggle("active", t === tab));
+        $("code-modal-output").textContent = buildCodeSnippet(activeCodeTab);
+      });
+    });
+    $("copy-code-btn").addEventListener("click", () => {
+      navigator.clipboard?.writeText($("code-modal-output").textContent || "");
+      showToast("Code snippet copied");
+    });
+
+    // Right Run Settings bindings
+    modelSelect.addEventListener("change", () => {
+      const opt = modelSelect.selectedOptions[0];
+      store.settings.model = modelSelect.value;
+      store.settings.contextLimit = Number(opt?.dataset.limit || 1048576);
+      store.savePrefs();
+      syncSettingsUI();
+    });
+
+    $("sync-models-btn").addEventListener("click", async () => {
+      const btn = $("sync-models-btn");
+      const prev = btn.textContent;
+      btn.textContent = "Syncing…";
+      btn.disabled = true;
+      try {
+        const liveModels = await Engine.fetchAvailableModels(store.settings.apiKey);
+        if (liveModels.length === 0) {
+          showToast("No generateContent models returned by API");
+          return;
+        }
+        const existingGroup = modelSelect.querySelector('optgroup[data-live-group="1"]');
+        if (existingGroup) existingGroup.remove();
+
+        const group = document.createElement("optgroup");
+        group.label = `Live from API (${liveModels.length})`;
+        group.dataset.liveGroup = "1";
+        for (const m of liveModels) {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.dataset.limit = String(m.inputTokenLimit);
+          const ctxLabel = m.inputTokenLimit >= 1_000_000
+            ? `${Math.round(m.inputTokenLimit / 1_048_576)}M`
+            : `${Math.round(m.inputTokenLimit / 1024)}k`;
+          opt.textContent = `${m.displayName} (${ctxLabel})`;
+          group.appendChild(opt);
+        }
+        modelSelect.prepend(group);
+        modelSelect.value = store.settings.model;
+        showToast(`Loaded ${liveModels.length} live models from Gemini API`);
+      } catch (err) {
+        showToast(err.message || "Could not sync models");
+      } finally {
+        btn.textContent = prev;
+        btn.disabled = false;
+      }
+    });
+
+    tempSlider.addEventListener("input", () => {
+      store.settings.temperature = Number(tempSlider.value);
+      tempVal.textContent = store.settings.temperature.toFixed(2);
+      store.savePrefs();
+    });
+
+    topPSlider.addEventListener("input", () => {
+      store.settings.topP = Number(topPSlider.value);
+      topPVal.textContent = store.settings.topP.toFixed(2);
+      store.savePrefs();
+    });
+
+    maxOutputInput.addEventListener("change", () => {
+      store.settings.maxOutputTokens = Math.max(64, Number(maxOutputInput.value) || 8192);
+      store.savePrefs();
+    });
+
+    thinkingLevelSelect.addEventListener("change", () => {
+      store.settings.thinkingLevel = thinkingLevelSelect.value;
+      store.savePrefs();
+    });
+
+    thinkingBudgetToggle.addEventListener("change", () => {
+      store.settings.setThinkingBudget = thinkingBudgetToggle.checked;
+      thinkingBudgetSliderWrap.hidden = !store.settings.setThinkingBudget;
+      thinkingDynamicHint.hidden = Boolean(store.settings.setThinkingBudget);
+      store.savePrefs();
+    });
+
+    thinkingBudgetSlider.addEventListener("input", () => {
+      store.settings.thinkingBudget = Number(thinkingBudgetSlider.value);
+      thinkingBudgetVal.textContent =
+        store.settings.thinkingBudget === 0 ? "0 (Off)" : String(store.settings.thinkingBudget);
+      store.savePrefs();
+    });
+
+    includeThoughtsToggle.addEventListener("change", () => {
+      store.settings.includeThoughts = includeThoughtsToggle.checked;
+      store.savePrefs();
+    });
+
+    toolStructured.addEventListener("change", () => {
+      store.settings.structuredOutput = toolStructured.checked;
+      store.savePrefs();
+    });
+
+    toolCodeExec.addEventListener("change", () => {
+      store.settings.codeExecution = toolCodeExec.checked;
+      store.savePrefs();
+    });
+
+    toolGrounding.addEventListener("change", () => {
+      store.settings.grounding = toolGrounding.checked;
+      store.savePrefs();
+    });
+
+    perfHudToggle.addEventListener("change", () => {
+      store.settings.showPerfHud = perfHudToggle.checked;
+      perfHud.hidden = !store.settings.showPerfHud;
+      store.savePrefs();
+    });
+
+    chunkSizeSelect.addEventListener("change", () => {
+      store.settings.chunkSize = Number(chunkSizeSelect.value);
+      store.savePrefs();
+      syncWorkspace();
+      showToast(`Chunk size set to ${(store.settings.chunkSize / 1000).toFixed(1)} KB`);
+    });
+
+    overscanSlider.addEventListener("input", () => {
+      store.settings.overscanPx = Number(overscanSlider.value);
+      overscanVal.textContent = `${store.settings.overscanPx}px`;
+      vList.setOverscan(store.settings.overscanPx);
+      store.savePrefs();
+    });
+
+    apiKeyInput.addEventListener("input", () => {
+      store.settings.apiKey = apiKeyInput.value.trim();
+      store.savePrefs();
+      const hasKey = Boolean(store.settings.apiKey);
+      engineModePill.textContent = hasKey ? "Live Gemini API" : "Local Simulator";
+      engineModePill.classList.toggle("live", hasKey);
+    });
+
+    $("reset-settings-btn").addEventListener("click", () => {
+      store.resetSettings();
+      vList.setOverscan(store.settings.overscanPx);
+      syncSettingsUI();
+      syncWorkspace();
+      showToast("Settings reset to defaults");
+    });
+
+    /* ----------------------------------------------------------------------
+       Google Drive Integration & JSON Export/Import
+       ---------------------------------------------------------------------- */
+    const drive = new GoogleDriveClient();
+    const driveModal = $("drive-modal");
+    const driveBtn = $("drive-btn");
+    const driveBtnLabel = $("drive-btn-label");
+    const driveStatusBadge = $("drive-status-badge");
+    const driveAccountName = $("drive-account-name");
+    const driveAccountSub = $("drive-account-sub");
+    const driveConnectBtn = $("drive-connect-btn");
+    const driveDisconnectBtn = $("drive-disconnect-btn");
+    const driveClientIdInput = $("drive-client-id-input");
+    const driveAutoSyncToggle = $("drive-autosync-toggle");
+    const driveReadonlyToggle = $("drive-readonly-toggle");
+    const driveSaveNowBtn = $("drive-save-now-btn");
+    const driveRefreshBtn = $("drive-refresh-btn");
+    const driveFilterInput = $("drive-filter-input");
+    const driveFilesList = $("drive-files-list");
+    const driveOriginWarning = $("drive-origin-warning");
+    const driveCurrentOrigin = $("drive-current-origin");
+
+    let cachedDriveFiles = [];
+    let autoDriveTimer = null;
+    let isDriveSyncing = false;
+
+    function formatBytes(bytes) {
+      const n = Number(bytes || 0);
+      if (!n) return "Doc";
+      if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + " MB";
+      if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+      return `${n} B`;
+    }
+
+    function updateDriveUI() {
+      const connected = drive.isConnected();
+      const session = store.getActiveSession();
+
+      driveClientIdInput.value = store.settings.driveClientId || "";
+      driveAutoSyncToggle.checked = Boolean(store.settings.driveAutoSync);
+      driveReadonlyToggle.checked = Boolean(store.settings.driveReadonly);
+
+      const isFileProto = window.location.protocol === "file:";
+      const isRawIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(window.location.hostname || "");
+      if (isFileProto) {
+        driveOriginWarning.hidden = false;
+        driveOriginWarning.innerHTML =
+          '<strong>Serve over HTTP to link Google Drive:</strong> Google OAuth blocks <code>file://</code> pages. Run <code>python -m http.server 8000 --directory .\\ai-studio-turbo</code> and open <code>http://localhost:8000</code>.';
+      } else if (isRawIp) {
+        driveOriginWarning.hidden = false;
+        driveOriginWarning.innerHTML =
+          '<strong>Use <code>localhost</code> or HTTPS:</strong> Google OAuth does not allow raw IP origins like <code>' +
+          Markdown.escapeHtml(window.location.origin) +
+          '</code>. Open <code>http://localhost:' +
+          Markdown.escapeHtml(window.location.port || "8000") +
+          '</code> instead (or an HTTPS URL on phone).';
+      } else {
+        driveOriginWarning.hidden = true;
+      }
+      driveCurrentOrigin.textContent = isFileProto || isRawIp ? "http://localhost:8000" : window.location.origin;
+
+      driveBtn.classList.toggle("connected", connected && !isDriveSyncing);
+      driveBtn.classList.toggle("syncing", isDriveSyncing);
+      if (isDriveSyncing) {
+        driveBtnLabel.textContent = "Syncing…";
+      } else if (connected && session?.driveFileId) {
+        driveBtnLabel.textContent = "Saved";
+      } else if (connected) {
+        driveBtnLabel.textContent = "Drive ✓";
+      } else {
+        driveBtnLabel.textContent = "Drive";
+      }
+
+      driveStatusBadge.textContent = connected ? "Connected" : drive.hasExpiredSession() ? "Session expired" : "Disconnected";
+      driveStatusBadge.classList.toggle("connected", connected);
+      driveConnectBtn.hidden = connected;
+      if (!driveConnectBtn.disabled) {
+        driveConnectBtn.textContent = drive.hasExpiredSession() ? "Reconnect Drive" : "Connect Drive";
+      }
+      driveDisconnectBtn.hidden = !connected;
+      driveSaveNowBtn.disabled = !connected || isDriveSyncing;
+      driveRefreshBtn.disabled = !connected;
+
+      if (connected && drive.user) {
+        driveAccountName.textContent = drive.user.displayName || "Google Account";
+        driveAccountSub.textContent = drive.user.emailAddress
+          ? `Linked (${drive.user.emailAddress}) · Persisted across refreshes`
+          : "Linked · Persisted across refreshes";
+      } else if (drive.hasExpiredSession()) {
+        driveAccountName.textContent = drive.user.displayName || "Google Account";
+        driveAccountSub.textContent = `Token expired for ${drive.user.emailAddress} — click Reconnect Drive.`;
+      } else {
+        driveAccountName.textContent = "Not linked to Google Drive";
+        driveAccountSub.textContent = 'Saves prompts to a "Google AI Studio" folder in your Drive.';
+      }
+    }
+
+    function renderDriveFiles(files) {
+      if (!drive.isConnected()) {
+        driveFilesList.innerHTML =
+          '<div class="drive-empty-msg">Connect Google Drive to browse, open, or attach prompts &amp; documents.</div>';
+        return;
+      }
+      if (!files || files.length === 0) {
+        const hasReadonly = drive.activeScope.includes("drive.readonly");
+        driveFilesList.innerHTML = hasReadonly
+          ? '<div class="drive-empty-msg">No matching files found in Google Drive. Click "Save current prompt to Drive" to create one.</div>'
+          : '<div class="drive-empty-msg">No files created by this app yet. <strong>Tip:</strong> Toggle on <code>drive.readonly</code> above to see existing legacy Google AI Studio files in your Drive.</div>';
+        return;
+      }
+
+      driveFilesList.innerHTML = files
+        .map((f) => {
+          const name = Markdown.escapeHtml(f.name);
+          const modified = f.modifiedTime ? new Date(f.modifiedTime).toLocaleString() : "";
+          const size = formatBytes(f.size);
+          const canOpenAsPrompt =
+            f.inStudioFolder ||
+            f.mimeType === "application/json" ||
+            f.mimeType === "application/vnd.google-makersuite.prompt" ||
+            /\.json$/i.test(f.name);
+          const tag = f.inStudioFolder ? "AI Studio · " : "";
+          return `
+            <div class="drive-file-row" data-drive-id="${Markdown.escapeHtml(f.id)}">
+              <div class="drive-file-meta">
+                <div class="drive-file-name" title="${name}">${name}</div>
+                <div class="drive-file-sub">${tag}${size}${modified ? " · " + Markdown.escapeHtml(modified) : ""}</div>
+              </div>
+              <div class="drive-file-actions">
+                ${canOpenAsPrompt ? `<button type="button" class="turn-action-btn" data-drive-open="${Markdown.escapeHtml(f.id)}">Open</button>` : ""}
+                <button type="button" class="turn-action-btn" data-drive-attach="${Markdown.escapeHtml(f.id)}">Attach</button>
+                ${
+                  f.webViewLink
+                    ? `<a class="turn-action-btn" href="${Markdown.escapeHtml(f.webViewLink)}" target="_blank" rel="noopener noreferrer">View</a>`
+                    : ""
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    async function refreshDriveFiles() {
+      if (!drive.isConnected()) {
+        renderDriveFiles([]);
+        return;
+      }
+      driveFilesList.innerHTML = '<div class="drive-empty-msg">Loading Google Drive files…</div>';
+      try {
+        cachedDriveFiles = await drive.listFiles(driveFilterInput.value);
+        renderDriveFiles(cachedDriveFiles);
+      } catch (err) {
+        driveFilesList.innerHTML = `<div class="drive-empty-msg">${Markdown.escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    async function syncActiveSessionToDrive(silent = false) {
+      if (!drive.isConnected() || isDriveSyncing) return;
+      const session = store.getActiveSession();
+      if (!session) return;
+
+      isDriveSyncing = true;
+      updateDriveUI();
+      try {
+        const result = await drive.saveSession(session, store.settings);
+        session.driveFileId = result.id;
+        session.driveSyncedAt = Date.now();
+        store.scheduleSave(session, { skipAutoDrive: true });
+        renderSessionList();
+        if (!silent) {
+          showToast(`Saved "${session.title}" to Google Drive`);
+          if (!driveModal.hidden) refreshDriveFiles();
+        }
+      } catch (err) {
+        if (!silent) showToast(err.message || "Google Drive sync failed");
+      } finally {
+        isDriveSyncing = false;
+        updateDriveUI();
+      }
+    }
+
+    // Debounced auto-sync to Drive when session changes
+    store.onSessionDirty = (session) => {
+      if (!drive.isConnected() || !store.settings.driveAutoSync) return;
+      if (session.id !== store.activeSessionId) return;
+      clearTimeout(autoDriveTimer);
+      autoDriveTimer = setTimeout(() => {
+        syncActiveSessionToDrive(true);
+      }, 2200);
+    };
+
+    driveBtn.addEventListener("click", () => {
+      driveModal.hidden = false;
+      updateDriveUI();
+      if (drive.isConnected()) refreshDriveFiles();
+    });
+
+    $("close-drive-modal").addEventListener("click", () => (driveModal.hidden = true));
+    driveModal.addEventListener("click", (e) => {
+      if (e.target === driveModal) driveModal.hidden = true;
+    });
+
+    driveClientIdInput.addEventListener("input", () => {
+      store.settings.driveClientId = driveClientIdInput.value.trim();
+      store.savePrefs();
+    });
+
+    driveAutoSyncToggle.addEventListener("change", () => {
+      store.settings.driveAutoSync = driveAutoSyncToggle.checked;
+      store.savePrefs();
+    });
+
+    driveReadonlyToggle.addEventListener("change", async () => {
+      store.settings.driveReadonly = driveReadonlyToggle.checked;
+      store.savePrefs();
+      if (drive.isConnected() && driveReadonlyToggle.checked && !drive.activeScope.includes("drive.readonly")) {
+        try {
+          await drive.connect({
+            clientId: store.settings.driveClientId,
+            includeReadonly: true,
+          });
+          updateDriveUI();
+          await refreshDriveFiles();
+          showToast("Enabled legacy Drive file browsing");
+        } catch (err) {
+          showToast(err.message || "Could not grant Drive read access");
+        }
+      }
+    });
+
+    driveConnectBtn.addEventListener("click", async () => {
+      driveConnectBtn.disabled = true;
+      driveConnectBtn.textContent = "Connecting…";
+      try {
+        await drive.connect({
+          clientId: store.settings.driveClientId,
+          includeReadonly: store.settings.driveReadonly,
+        });
+        showToast("Connected to Google Drive");
+        updateDriveUI();
+        await refreshDriveFiles();
+      } catch (err) {
+        showToast(err.message || "Could not connect to Google Drive");
+      } finally {
+        driveConnectBtn.disabled = false;
+        driveConnectBtn.textContent = "Connect Drive";
+        updateDriveUI();
+      }
+    });
+
+    driveDisconnectBtn.addEventListener("click", () => {
+      drive.disconnect();
+      cachedDriveFiles = [];
+      updateDriveUI();
+      renderDriveFiles([]);
+      showToast("Disconnected from Google Drive");
+    });
+
+    driveSaveNowBtn.addEventListener("click", () => syncActiveSessionToDrive(false));
+    driveRefreshBtn.addEventListener("click", refreshDriveFiles);
+
+    let driveFilterTimer = null;
+    driveFilterInput.addEventListener("input", () => {
+      clearTimeout(driveFilterTimer);
+      driveFilterTimer = setTimeout(refreshDriveFiles, 250);
+    });
+
+    driveFilesList.addEventListener("click", async (e) => {
+      const openBtn = e.target.closest("[data-drive-open]");
+      const attachBtn = e.target.closest("[data-drive-attach]");
+      const fileId = openBtn?.dataset.driveOpen || attachBtn?.dataset.driveAttach;
+      if (!fileId) return;
+      const file = cachedDriveFiles.find((f) => f.id === fileId);
+      if (!file) return;
+
+      const btn = openBtn || attachBtn;
+      const prevLabel = btn.textContent;
+      btn.textContent = "Loading…";
+      btn.disabled = true;
+
+      try {
+        const rawText = await drive.downloadFileText(file);
+        if (openBtn) {
+          const parsed = DriveFormat.parsePromptPayload(rawText, file.name);
+          if (!parsed) {
+            showToast("Not a recognized prompt JSON — use Attach to add as context");
+            return;
+          }
+          if (isStreaming) activeAbort?.abort();
+          store.importSession(parsed, { driveFileId: file.id, driveSyncedAt: Date.now() });
+          syncWorkspace({ scrollToBottom: true });
+          updateDriveUI();
+          driveModal.hidden = true;
+          showToast(`Opened "${parsed.title}" from Google Drive`);
+        } else if (attachBtn) {
+          pendingAttachments.push({
+            id: "att_" + Math.random().toString(36).slice(2, 8),
+            name: `Drive: ${file.name}`,
+            text: `\`\`\`\n// Google Drive file: ${file.name}\n${rawText}\n\`\`\``,
+            tokens: Markdown.estimateTokensFast(rawText),
+          });
+          renderAttachments();
+          driveModal.hidden = true;
+          showToast(`Attached "${file.name}" from Drive (${formatCompactNumber(Markdown.estimateTokensFast(rawText))} tok)`);
+        }
+      } catch (err) {
+        showToast(err.message || "Failed to load Drive file");
+      } finally {
+        btn.textContent = prevLabel;
+        btn.disabled = false;
+      }
+    });
+
+    // Offline / Local JSON Export & Import (compatible with official AI Studio Drive files!)
+    $("export-json-btn").addEventListener("click", () => {
+      const session = store.getActiveSession();
+      const json = DriveFormat.serializeSession(session, store.settings);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${(session.title || "prompt").replace(/[\\/:*?"<>|]/g, "_")}.aistudio.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("Exported prompt JSON");
+    });
+
+    $("import-json-input").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = DriveFormat.parsePromptPayload(text, file.name);
+        if (!parsed) {
+          showToast("Unrecognized JSON format (expected AI Studio prompt JSON)");
+          return;
+        }
+        if (isStreaming) activeAbort?.abort();
+        store.importSession(parsed);
+        syncWorkspace({ scrollToBottom: true });
+        driveModal.hidden = true;
+        showToast(`Imported "${parsed.title}" (${parsed.turns.length} turns)`);
+      } catch (err) {
+        showToast(err.message || "Failed to import JSON");
+      }
+    });
+
+    /* ----------------------------------------------------------------------
+       Live FPS Telemetry Loop (zero DOM churn — updates twice per second)
+       ---------------------------------------------------------------------- */
+    let frames = 0;
+    let lastFpsSample = performance.now();
+    function tickFps(now) {
+      frames++;
+      const dt = now - lastFpsSample;
+      if (dt >= 500) {
+        const fps = Math.min(240, Math.round((frames * 1000) / dt));
+        if (!perfHud.hidden) {
+          hudFps.textContent = String(fps);
+          fpsDot.classList.toggle("warn", fps < 50 && fps >= 30);
+          fpsDot.classList.toggle("bad", fps < 30);
+        }
+        frames = 0;
+        lastFpsSample = now;
+      }
+      requestAnimationFrame(tickFps);
+    }
+    requestAnimationFrame(tickFps);
+
+    // Initial hydrate
+    syncSettingsUI();
+    syncWorkspace({ scrollToBottom: true });
+    updateDriveUI();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})(window);

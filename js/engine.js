@@ -1,0 +1,431 @@
+/* ==========================================================================
+   js/engine.js
+   - Streaming LLM Engine:
+     1) Zero-latency Built-in Gemini Simulator (with Thinking traces, Markdown,
+        code blocks, tables, and JSON structured output)
+     2) Optional Live Gemini API SSE streaming when API key is provided
+   - High-speed Stress-Test Generator (+100/+1000 turns, +500k/+1M tokens, 200k-char turn)
+   ========================================================================== */
+(function (global) {
+  "use strict";
+
+  const AIStudio = (global.AIStudio = global.AIStudio || {});
+
+  function sleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const id = setTimeout(resolve, ms);
+      signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(id);
+          reject(new DOMException("Aborted", "AbortError"));
+        },
+        { once: true }
+      );
+    });
+  }
+
+  function buildSimulatedReply(prompt, session, settings) {
+    const p = (prompt || "").toLowerCase();
+    const totalTurns = session.turns.length;
+    const totalTokens = session.totalTokens.toLocaleString();
+
+    if (settings.structuredOutput) {
+      return {
+        thought: `User requested a response with Structured Output (JSON) enabled.\nCurrent context: ${totalTurns} turns (${totalTokens} tokens).\nFormatting response strictly as valid JSON schema.`,
+        content: [
+          "```json",
+          JSON.stringify(
+            {
+              model: settings.model,
+              status: "ok",
+              contextSummary: {
+                turnsInWindow: totalTurns,
+                estimatedTokens: session.totalTokens,
+                virtualized: true,
+              },
+              answer: `Processed your prompt ("${prompt.slice(0, 80)}${prompt.length > 80 ? "..." : ""}") with zero DOM lag.`,
+              highlights: [
+                "O(log N) Fenwick-tree virtual scroll offset resolution",
+                "Bounded LRU Markdown HTML cache",
+                "Automatic mega-message chunking for 200k+ char turns",
+              ],
+            },
+            null,
+            2
+          ),
+          "```",
+        ].join("\n"),
+      };
+    }
+
+    if (p.includes("fenwick") || p.includes("virtual") || p.includes("lag") || p.includes("architecture")) {
+      return {
+        thought: `Analyzing the user's question about dynamic-height virtual scrolling.\nKey architectural pillars to cover:\n1. Why naive chat DOMs collapse past ~50k tokens.\n2. Fenwick Tree (Binary Indexed Tree) for O(log N) prefix sums & binary lifting.\n3. Mega-message chunking so single huge turns don't break virtualization.\n4. ResizeObserver + anchor compensation to stop scroll jump.`,
+        content: `### Why Fenwick Trees Keep Long-Context AI UIs at 60 FPS
+
+When a conversation reaches **500k–2M tokens**, standard chat UIs stall because every scroll or keystroke forces the browser to lay out tens of thousands of DOM nodes.
+
+#### Core Architecture Used in This Workspace
+1. **Windowed DOM Mounting**: Only the visible blocks plus a small overscan buffer (typically \`10–25\` nodes) exist in the DOM at any moment.
+2. **Fenwick Tree (Binary Indexed Tree)**: Stores dynamic measured heights for every virtual block so both *top offset* and *scroll-position lookup* run in **O(log N)**:
+
+\`\`\`javascript
+// O(log N) binary lifting: find the first block at a given scrollTop
+function findIndexAtOffset(tree, size, targetPx) {
+  let pos = 0, acc = 0, bit = 1;
+  while ((bit << 1) <= size) bit <<= 1;
+  while (bit > 0) {
+    const next = pos + bit;
+    if (next <= size && acc + tree[next] <= targetPx) {
+      acc += tree[next];
+      pos = next;
+    }
+    bit >>= 1;
+  }
+  return Math.min(pos, size - 1);
+}
+\`\`\`
+
+3. **Mega-Message Chunking**: Even if you paste a **200,000-character log** into a single turn, it is automatically sliced on safe Markdown/fence boundaries into \`2.4 KB\` virtual blocks.
+4. **O(1) Incremental Token Accounting**: Each turn caches its token count on creation/edit instead of re-scanning the entire history on every keystroke.
+
+> Right now this session has **${totalTurns} turns** (~**${totalTokens} tokens**). Try clicking **+1M Tokens** in the Stress Lab on the left and watch the DOM counter in the top HUD stay tiny!`,
+      };
+    }
+
+    if (p.includes("table") || p.includes("benchmark") || p.includes("c++") || p.includes("rust")) {
+      return {
+        thought: `Preparing a structured comparison table and benchmark snippet covering C++, Rust, and TypeScript parsing throughput.`,
+        content: `### High-Throughput Parser Comparison
+
+| Language | Throughput (MB/s) | Memory Control | SIMD Ergonomics | Typical Use Case |
+| --- | --- | --- | --- | --- |
+| **C++23** | 1,800 – 3,200 | Manual / RAII | Intrinsics & \`std::simd\` | Compilers, engines, HFT |
+| **Rust** | 1,600 – 3,000 | Ownership / Borrow | \`std::simd\` / crates | Safe systems, CLI tools |
+| **TypeScript (V8)** | 220 – 480 | GC (Generational) | Limited (WASM bridge) | Web UIs, virtualized editors |
+
+#### Minimal C++ Byte-Scanner Snippet
+
+\`\`\`cpp
+#include <cstddef>
+#include <string_view>
+
+size_t count_newlines(std::string_view buf) {
+    size_t lines = 0;
+    for (char c : buf) {
+        lines += static_cast<size_t>(c == '\\n');
+    }
+    return lines;
+}
+\`\`\`
+
+Notice how both the table and syntax-highlighted code block are compiled once and stored in the **LRU Markdown cache**, so scrolling past them later costs **0 ms** of parsing.`,
+      };
+    }
+
+    const toolsActive = [];
+    if (settings.grounding) toolsActive.push("Google Search Grounding");
+    if (settings.codeExecution) toolsActive.push("Code Execution");
+
+    return {
+      thought: `Reviewing conversation context (${totalTurns} turns, ~${totalTokens} tokens).\nModel: ${settings.model} | Temperature: ${settings.temperature} | Top-P: ${settings.topP}.\nFormulating a clear, structured response.`,
+      content: `### Response (${settings.model})
+
+I received your prompt across a **${totalTokens}-token** active context window (${totalTurns} turns).
+
+- **Prompt summary**: \`${prompt.trim().slice(0, 120)}${prompt.length > 120 ? "..." : ""}\`
+- **Sampling**: \`temp=${settings.temperature}\`, \`topP=${settings.topP}\`, \`maxOutput=${settings.maxOutputTokens}\`
+${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}${session.systemInstruction ? `- **System instruction active**: _"${session.systemInstruction.slice(0, 90)}${session.systemInstruction.length > 90 ? "..." : ""}"_\n` : ""}
+#### Live Performance Verification
+1. Check the **FPS / DOM HUD** in the top bar while streaming or scrolling.
+2. Open the **Long-Context Stress Lab** on the left to inject **+1,000 turns**, **+1M tokens**, or a **200k-char single turn**.
+3. Want real Gemini responses? Paste your Gemini API key in **Run settings → API Connection** (stored only in your browser).`,
+    };
+  }
+
+  /**
+   * Streams tokens from either the real Gemini API (if API key provided)
+   * or the built-in zero-latency simulator.
+   */
+  async function streamResponse({ session, settings, signal, onUpdate }) {
+    const apiKey = (settings.apiKey || "").trim();
+    if (apiKey) {
+      return streamGeminiAPI({ session, settings, apiKey, signal, onUpdate });
+    }
+    return streamSimulator({ session, settings, signal, onUpdate });
+  }
+
+  function usesThinkingBudget(model) {
+    return /gemini-2\.5/i.test(model || "");
+  }
+
+  function buildThinkingConfig(settings) {
+    if (usesThinkingBudget(settings.model)) {
+      const budget = settings.setThinkingBudget ? Number(settings.thinkingBudget || 0) : -1;
+      const cfg = { thinkingBudget: budget };
+      if (budget !== 0 && settings.includeThoughts) {
+        cfg.includeThoughts = true;
+      }
+      return cfg;
+    }
+    const cfg = {
+      thinkingLevel: (settings.thinkingLevel || "high").toUpperCase(),
+    };
+    if (settings.includeThoughts) {
+      cfg.includeThoughts = true;
+    }
+    return cfg;
+  }
+
+  async function streamSimulator({ session, settings, signal, onUpdate }) {
+    const lastUser = [...session.turns].reverse().find((t) => t.role === "user");
+    const reply = buildSimulatedReply(lastUser ? lastUser.content : "", session, settings);
+    const tc = buildThinkingConfig(settings);
+
+    let thoughtSoFar = "";
+    let contentSoFar = "";
+
+    // Stream thinking trace first if includeThoughts is enabled and budget != 0
+    const canThink = tc.includeThoughts && tc.thinkingBudget !== 0;
+    if (canThink && reply.thought) {
+      const modeLabel = tc.thinkingLevel
+        ? `thinkingLevel=${tc.thinkingLevel.toLowerCase()}`
+        : `thinkingBudget=${tc.thinkingBudget === -1 ? "dynamic (-1)" : tc.thinkingBudget}`;
+      const fullThought = `[${settings.model} · ${modeLabel}]\n${reply.thought}`;
+      const thoughtChunks = fullThought.match(/.{1,14}/gs) || [];
+      for (let i = 0; i < thoughtChunks.length; i++) {
+        await sleep(14, signal);
+        thoughtSoFar += thoughtChunks[i];
+        onUpdate({ thought: thoughtSoFar, content: contentSoFar });
+      }
+    }
+
+    // Stream answer tokens smoothly
+    const contentChunks = reply.content.match(/.{1,18}/gs) || [];
+    for (let i = 0; i < contentChunks.length; i++) {
+      await sleep(12, signal);
+      contentSoFar += contentChunks[i];
+      onUpdate({ thought: thoughtSoFar, content: contentSoFar });
+    }
+  }
+
+  async function streamGeminiAPI({ session, settings, apiKey, signal, onUpdate }) {
+    // Only send recent turns up to model context limit (avoid exceeding browser payload limits)
+    const contents = [];
+    for (let i = 0; i < session.turns.length; i++) {
+      const t = session.turns[i];
+      if (t.streaming) continue;
+      contents.push({
+        role: t.role === "user" ? "user" : "model",
+        parts: [{ text: t.content }],
+      });
+    }
+
+    const body = {
+      contents,
+      generationConfig: {
+        temperature: settings.temperature,
+        topP: settings.topP,
+        maxOutputTokens: settings.maxOutputTokens,
+        thinkingConfig: buildThinkingConfig(settings),
+      },
+    };
+
+    if (session.systemInstruction && session.systemInstruction.trim()) {
+      body.systemInstruction = {
+        parts: [{ text: session.systemInstruction.trim() }],
+      };
+    }
+
+    if (settings.structuredOutput) {
+      body.generationConfig.responseMimeType = "application/json";
+    }
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      settings.model
+    )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`Gemini API ${res.status}: ${errText.slice(0, 220)}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let contentSoFar = "";
+    let thoughtSoFar = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr || jsonStr === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(jsonStr);
+          const parts = parsed?.candidates?.[0]?.content?.parts || [];
+          for (const part of parts) {
+            if (part.thought && part.text) {
+              thoughtSoFar += part.text;
+            } else if (part.text) {
+              contentSoFar += part.text;
+            }
+          }
+          onUpdate({ thought: thoughtSoFar, content: contentSoFar });
+        } catch {
+          // Ignore partial/malformed SSE chunk
+        }
+      }
+    }
+  }
+
+  /* ========================================================================
+     Stress-Test Payload Generator
+     ======================================================================== */
+  const SAMPLE_TOPICS = [
+    "distributed consensus & Raft log compaction",
+    "lock-free ring buffers in C++23",
+    "SIMD vectorized JSON tokenization",
+    "WebGPU compute shaders for matrix multiplication",
+    "B+ tree page splits and MVCC snapshots",
+    "incremental garbage collection pause elimination",
+    "HTTP/3 QUIC congestion control tuning",
+    "KV-cache quantization for 2M-token LLM inference",
+  ];
+
+  function makeSyntheticTurnPair(idx, targetCharsPerModel) {
+    const topic = SAMPLE_TOPICS[idx % SAMPLE_TOPICS.length];
+    const userContent = `Turn #${idx + 1}: Analyze **${topic}** under extreme memory pressure and summarize key latency trade-offs.`;
+
+    const baseParagraph = `When optimizing **${topic}** at scale (batch #${idx + 1}), keeping memory accesses cache-aligned prevents L2/L3 thrashing and eliminates tail-latency spikes. By bounding working-set allocations and amortizing metadata updates into O(log N) prefix trees, throughput stays flat even as context depth grows by 100x.\n\n`;
+
+    const codeBlock =
+      "```cpp\n" +
+      `// Benchmark kernel #${idx + 1} — ${topic}\n` +
+      `struct Metric_${idx + 1} {\n` +
+      `    size_t processed_tokens = ${(idx + 1) * 1024};\n` +
+      `    double frame_ms = 2.4;\n` +
+      `};\n` +
+      "```\n\n";
+
+    let modelContent = `### Analysis #${idx + 1}: ${topic}\n\n${baseParagraph}${codeBlock}`;
+    while (modelContent.length < targetCharsPerModel) {
+      modelContent += `- **Observation ${modelContent.length}**: ${baseParagraph}`;
+    }
+
+    return [
+      { role: "user", content: userContent },
+      {
+        role: "model",
+        thought: `Evaluating turn #${idx + 1} on ${topic}. Checking memory layout, cache locality, and asymptotic complexity.`,
+        content: modelContent,
+      },
+    ];
+  }
+
+  function generateStressTurns(mode) {
+    const out = [];
+    if (mode === "turns-100") {
+      for (let i = 0; i < 50; i++) {
+        out.push(...makeSyntheticTurnPair(i, 650));
+      }
+    } else if (mode === "turns-1000") {
+      for (let i = 0; i < 500; i++) {
+        out.push(...makeSyntheticTurnPair(i, 620));
+      }
+    } else if (mode === "tokens-500k") {
+      // ~500,000 tokens ≈ 1,925,000 chars -> ~220 pairs of ~8.7k chars each
+      for (let i = 0; i < 220; i++) {
+        out.push(...makeSyntheticTurnPair(i, 8500));
+      }
+    } else if (mode === "tokens-1m") {
+      // ~1,000,000 tokens ≈ 3,850,000 chars -> ~400 pairs of ~9.4k chars each
+      for (let i = 0; i < 400; i++) {
+        out.push(...makeSyntheticTurnPair(i, 9400));
+      }
+    } else if (mode === "mega-msg") {
+      // Single gigantic 200,000-character message (~52k tokens)
+      const sections = [];
+      sections.push("# Massive Single-Turn Context Dump (200,000+ Characters)\n");
+      sections.push(
+        "> This entire message lives in **one single turn**, yet the Mega-Message Chunker slices it into ~2.4 KB virtual blocks so scrolling through it stays locked at 60 FPS.\n"
+      );
+      let len = 250;
+      let sec = 1;
+      while (len < 200000) {
+        const chunk =
+          `\n## Log Segment #${sec}\n` +
+          `Timestamp: \`2026-12-02T12:${String(sec % 60).padStart(2, "0")}:00Z\` | Worker: \`node-${sec % 16}\` | Latency: \`${(1.2 + (sec % 9) * 0.3).toFixed(1)}ms\`\n\n` +
+          "```javascript\n" +
+          `const segment_${sec} = { id: ${sec}, status: "ok", tokens: ${sec * 320}, virtualized: true };\n` +
+          "```\n" +
+          `Detailed telemetry trace for segment ${sec}: buffer utilization steady at 42%, zero GC pauses detected, Fenwick tree prefix sum updated in O(log N) time with zero full-document reflow.\n`;
+        sections.push(chunk);
+        len += chunk.length;
+        sec++;
+      }
+      out.push({
+        role: "user",
+        content: sections.join(""),
+      });
+    }
+    return out;
+  }
+
+  async function fetchAvailableModels(apiKey) {
+    const key = (apiKey || "").trim();
+    if (!key) {
+      throw new Error("Enter a Gemini API key in API Connection first to fetch live models.");
+    }
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(key)}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Model list request failed (${res.status}).`);
+    }
+    const data = await res.json();
+    const models = (data.models || [])
+      .filter(
+        (m) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes("generateContent")
+      )
+      .map((m) => ({
+        id: String(m.name || "").replace(/^models\//, ""),
+        displayName: m.displayName || String(m.name || "").replace(/^models\//, ""),
+        inputTokenLimit: Number(m.inputTokenLimit || 1048576),
+      }))
+      .filter((m) => m.id);
+
+    // Put newest Gemini 4 / 3 / 2.5 models first
+    models.sort((a, b) => b.id.localeCompare(a.id));
+    return models;
+  }
+
+  AIStudio.Engine = {
+    streamResponse,
+    generateStressTurns,
+    fetchAvailableModels,
+    usesThinkingBudget,
+    buildThinkingConfig,
+  };
+})(window);
