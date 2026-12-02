@@ -2,6 +2,8 @@
 
 A fast, lag-free, client-side **Google AI Studio** workspace engineered to stay smooth at **500k–1M+ tokens** and thousands of turns on both desktop and phone browsers.
 
+Disclaimer: This project is completely vibe-coded by Gemini 4 Neon and is currently undergoing manual review and tests!
+
 ## Key Features
 - **Lag-Free Long-Context Engine**:
   - Dynamic-height virtual scroller backed by a **Fenwick Tree (Binary Indexed Tree)** for `O(log N)` scroll lookups and height updates.
