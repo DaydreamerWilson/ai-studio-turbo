@@ -19,5 +19,20 @@ Disclaimer: This project is completely vibe-coded by Gemini 4 Neon and is curren
 - **Phone & Tablet Compatible**:
   - `100dvh` + `visualViewport` virtual-keyboard handling, safe-area insets, GPU slide-over drawers, and iOS Safari 16px anti-zoom inputs.
 
+## Setting Up Google Drive Sync (Optional)
+Google Drive sync runs entirely in your browser using Google Identity Services (no backend required). To connect your own Drive:
+
+1. **Enable Google Drive API**: Open [Google Cloud Console](https://console.cloud.google.com/), create or select a project, go to **APIs & Services → Library**, search for **Google Drive API**, and click **Enable**.
+2. **Configure Audience**: Go to **Google Auth Platform → Audience** *(or OAuth consent screen)*:
+   - Set **User type** to **External** (keeps personal `@gmail.com` accounts allowed) and leave **Publishing status** on **Testing** (no Google app verification needed).
+   - Under **Test users**, click **+ Add users**, add your Google email address, and click **Save**.
+3. **Create a Web OAuth Client ID**: Go to **APIs & Services → Credentials → Create Credentials → OAuth client ID** and choose **Web application**.
+4. **Add Authorized JavaScript Origins** *(no trailing slash)*:
+   - **Local testing**: add both `http://localhost:8000` and `http://localhost` *(Google OAuth blocks `file://` and raw IPs like `127.0.0.1` or `192.168.x.x`)*.
+   - **Hosted (desktop & phone)**: add your `https://` origin (e.g., `https://your-site.github.io`).
+5. **Connect in the App**: Serve the folder over HTTP (`python -m http.server 8000`) or open your HTTPS URL, click **Drive** in the top bar, paste your Client ID, and click **Connect Drive**.
+   - Make sure the Google Drive permission checkbox is ticked in Google's sign-in popup.
+   - Toggle on **`drive.readonly`** in the Drive modal if you also want to browse and open pre-existing legacy Google AI Studio files.
+
 ## Privacy & Security
 - Zero backend server — your Gemini API key and Google OAuth Client ID are stored **only** in your browser's `localStorage`.
