@@ -11,6 +11,7 @@
   <script src="js/markdown.js" defer></script>
   <script src="js/virtual-list.js" defer></script>
   <script src="js/store.js" defer></script>
+  <script src="js/ember.js" defer></script>
   <script src="js/engine.js" defer></script>
   <script src="js/drive.js" defer></script>
   <script src="js/app.js" defer></script>
@@ -126,6 +127,12 @@
         </div>
 
         <div class="top-bar-right">
+          <button class="toolbar-btn ember-btn" id="ember-btn" title="Ember v4 Memory Inspector — Concept Pages, Fact Ledger &amp; Live Search">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M12.5 2.5C12.5 6.8 9.2 8.7 9.2 12.2C9.2 14.1 10.6 15.5 12.3 15.5C14.2 15.5 15.4 14.1 15.4 12.1C15.4 10.7 14.8 9.6 14.2 8.7C16.8 10 18.8 12.4 18.8 15.4C18.8 19.1 15.8 21.8 12 21.8C8.2 21.8 5.2 19.1 5.2 15.2C5.2 10.8 8.3 7.5 12.5 2.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+            </svg>
+            <span id="ember-btn-label">Ember</span>
+          </button>
           <button class="toolbar-btn drive-btn" id="drive-btn" title="Connect, save &amp; open prompts in Google Drive">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
               <path d="M8.5 3.5H15.5L22 14.8L18.5 20.5H5.5L2 14.8L8.5 3.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
@@ -419,6 +426,90 @@
           </div>
         </div>
 
+        <!-- Ember v4 Memory Compression -->
+        <div class="setting-group card-group ember-card" id="ember-card">
+          <div class="setting-row">
+            <div class="ember-card-title-wrap">
+              <span class="setting-group-title">Ember v4 Memory</span>
+              <span class="ember-status-chip active" id="ember-status-chip">Active</span>
+            </div>
+            <label class="switch" title="Enable Ember v4 concept-page + Fact Ledger compression">
+              <input type="checkbox" id="ember-enabled-toggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="ember-settings-body" id="ember-settings-body">
+            <div class="sub-setting">
+              <div class="setting-row">
+                <label class="sub-label" for="ember-budget-slider">Active context budget</label>
+                <span class="setting-val" id="ember-budget-val">6,000 tok</span>
+              </div>
+              <input type="range" id="ember-budget-slider" min="2000" max="32000" step="500" value="6000" />
+            </div>
+
+            <div class="sub-setting">
+              <div class="setting-row">
+                <label class="sub-label" for="ember-hot-slider">Hot recent turns</label>
+                <span class="setting-val" id="ember-hot-val">4</span>
+              </div>
+              <input type="range" id="ember-hot-slider" min="2" max="12" step="1" value="4" />
+            </div>
+
+            <div class="sub-setting">
+              <div class="setting-row">
+                <label class="sub-label" for="ember-topk-slider">Top-K retrieved scenes</label>
+                <span class="setting-val" id="ember-topk-val">4</span>
+              </div>
+              <input type="range" id="ember-topk-slider" min="1" max="8" step="1" value="4" />
+            </div>
+
+            <div class="setting-row">
+              <label class="sub-label" for="ember-expand-select">Scene window</label>
+              <select id="ember-expand-select" class="compact-select">
+                <option value="1">&plusmn;1 page</option>
+                <option value="2" selected>&plusmn;2 pages</option>
+                <option value="4">&plusmn;4 pages</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <label class="sub-label" for="ember-mode-select">Semantic backend</label>
+              <select id="ember-mode-select" class="compact-select">
+                <option value="hybrid" selected>Hybrid INT8 (WebGPU/CPU)</option>
+                <option value="gemini">Gemini Dense + Hybrid</option>
+                <option value="local-cuda">Local CUDA GPU Bridge</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <label class="sub-label" for="ember-webgpu-toggle">WebGPU acceleration <span class="ember-status-chip" id="ember-webgpu-chip">Checking…</span></label>
+              <label class="switch" title="Run Ember v4 packed INT8 cosine scoring via WGSL WebGPU compute shader">
+                <input type="checkbox" id="ember-webgpu-toggle" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="sub-setting" id="ember-cuda-url-wrap" hidden>
+              <label class="sub-label" for="ember-cuda-url-input">Neuronlab CUDA bridge URL</label>
+              <input
+                type="text"
+                id="ember-cuda-url-input"
+                class="studio-input"
+                value="http://127.0.0.1:8787"
+                placeholder="http://127.0.0.1:8787"
+                spellcheck="false"
+              />
+            </div>
+
+            <div class="ember-mini-stats" id="ember-mini-stats">0 pages · 0 facts · Ready</div>
+
+            <button type="button" class="toolbar-btn primary-outline ember-open-btn" id="open-ember-modal-btn">
+              Inspect Memory &amp; Fact Ledger &rarr;
+            </button>
+          </div>
+        </div>
+
         <!-- Tools -->
         <div class="setting-group card-group">
           <div class="setting-group-title">Tools</div>
@@ -615,6 +706,129 @@
             <div class="drive-empty-msg">Connect Google Drive to browse, open, or attach prompts &amp; documents.</div>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ember v4 Memory Inspector Modal -->
+  <div class="modal-backdrop" id="ember-modal" hidden>
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="ember-modal-title">
+      <div class="modal-header">
+        <div class="drive-modal-heading">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+            <path d="M12.5 2.5C12.5 6.8 9.2 8.7 9.2 12.2C9.2 14.1 10.6 15.5 12.3 15.5C14.2 15.5 15.4 14.1 15.4 12.1C15.4 10.7 14.8 9.6 14.2 8.7C16.8 10 18.8 12.4 18.8 15.4C18.8 19.1 15.8 21.8 12 21.8C8.2 21.8 5.2 19.1 5.2 15.2C5.2 10.8 8.3 7.5 12.5 2.5Z" stroke="var(--ember-accent, #ff8a4c)" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <h3 id="ember-modal-title">Ember v4 Memory</h3>
+          <span class="ember-status-chip active" id="ember-modal-badge">Active</span>
+        </div>
+        <button class="icon-btn sm" id="close-ember-modal" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="modal-tabs ember-modal-tabs">
+        <button class="tab-btn active" data-ember-tab="overview">Overview &amp; Payload</button>
+        <button class="tab-btn" data-ember-tab="ledger">Fact Ledger <span class="tab-count-pill" id="ember-ledger-tab-count">0</span></button>
+        <button class="tab-btn" data-ember-tab="search">Memory Search</button>
+      </div>
+
+      <div class="ember-modal-body">
+        <!-- Tab 1: Overview & Payload -->
+        <section class="ember-pane" id="ember-pane-overview">
+          <div class="ember-stat-grid">
+            <div class="ember-stat-card">
+              <span class="ember-stat-label">Token Compression</span>
+              <strong class="ember-stat-value" id="ember-stat-compression">1.0&times;</strong>
+              <span class="ember-stat-sub" id="ember-stat-compression-sub">0 &rarr; 0 tok sent</span>
+            </div>
+            <div class="ember-stat-card">
+              <span class="ember-stat-label">KV-Cache Footprint</span>
+              <strong class="ember-stat-value" id="ember-stat-kv">0 KB</strong>
+              <span class="ember-stat-sub" id="ember-stat-kv-sub">INT8 concept vectors</span>
+            </div>
+            <div class="ember-stat-card">
+              <span class="ember-stat-label">Indexed Memory</span>
+              <strong class="ember-stat-value" id="ember-stat-pages">0 pages</strong>
+              <span class="ember-stat-sub" id="ember-stat-facts">0 facts · 0 protected entities</span>
+            </div>
+            <div class="ember-stat-card">
+              <span class="ember-stat-label">Retrieval Speed</span>
+              <strong class="ember-stat-value" id="ember-stat-latency">0.0 ms</strong>
+              <span class="ember-stat-sub" id="ember-stat-backend">Hybrid Local INT8</span>
+            </div>
+          </div>
+
+          <div class="ember-budget-card">
+            <div class="setting-row">
+              <span class="setting-label">Active Prompt Budget Breakdown</span>
+              <span class="ember-budget-summary" id="ember-budget-summary">0 / 6,000 tok</span>
+            </div>
+            <div class="ember-budget-bar" id="ember-budget-bar">
+              <div class="ember-bar-seg hot" id="ember-seg-hot" style="width: 0%" title="Hot recent turns"></div>
+              <div class="ember-bar-seg ledger" id="ember-seg-ledger" style="width: 0%" title="World-State Fact Ledger"></div>
+              <div class="ember-bar-seg retrieved" id="ember-seg-retrieved" style="width: 0%" title="Retrieved archived scenes + origin anchors"></div>
+            </div>
+            <div class="ember-legend">
+              <span><i class="dot hot"></i>Hot Window (<span id="ember-leg-hot">0</span> tok)</span>
+              <span><i class="dot ledger"></i>Fact Ledger (<span id="ember-leg-ledger">0</span> tok)</span>
+              <span><i class="dot retrieved"></i>Retrieved Scenes (<span id="ember-leg-ret">0</span> tok)</span>
+              <span class="ember-leg-saved" id="ember-leg-saved">Saved: 0 tok</span>
+            </div>
+          </div>
+
+          <div class="ember-payload-section">
+            <div class="setting-row">
+              <span class="setting-label">Next Compressed API Payload Preview</span>
+              <div class="ember-payload-actions">
+                <button type="button" class="toolbar-btn" id="ember-refresh-preview-btn">Refresh preview</button>
+                <button type="button" class="toolbar-btn" id="ember-copy-payload-btn">Copy</button>
+              </div>
+            </div>
+            <pre class="modal-code ember-payload-pre"><code id="ember-payload-preview">Add turns to this session or run a Stress Lab test to inspect Ember v4's compressed context payload.</code></pre>
+          </div>
+        </section>
+
+        <!-- Tab 2: World-State Fact Ledger -->
+        <section class="ember-pane" id="ember-pane-ledger" hidden>
+          <div class="ember-ledger-toolbar">
+            <div class="ember-filter-pills" id="ember-ledger-cat-pills">
+              <button type="button" class="chip-btn active" data-fact-cat="ALL">All</button>
+              <button type="button" class="chip-btn" data-fact-cat="EXACT">EXACT</button>
+              <button type="button" class="chip-btn" data-fact-cat="ENTITY">ENTITY</button>
+              <button type="button" class="chip-btn" data-fact-cat="STATE">STATE</button>
+              <button type="button" class="chip-btn" data-fact-cat="PINNED">Pinned</button>
+            </div>
+            <input type="text" id="ember-ledger-filter" class="compact-search" placeholder="Filter facts..." />
+          </div>
+
+          <form class="ember-add-fact-form" id="ember-add-fact-form">
+            <select id="ember-new-fact-cat" class="compact-select" aria-label="Fact category">
+              <option value="EXACT">EXACT</option>
+              <option value="ENTITY">ENTITY</option>
+              <option value="STATE">STATE</option>
+            </select>
+            <input type="text" id="ember-new-fact-key" class="studio-input" placeholder="Key (e.g. Launch Code, Protagonist)" required />
+            <input type="text" id="ember-new-fact-val" class="studio-input" placeholder="Value (e.g. OMEGA-7741, alive in harbor)" required />
+            <button type="submit" class="run-btn sm">+ Pin Fact</button>
+          </form>
+
+          <div class="ember-ledger-list" id="ember-ledger-list">
+            <div class="drive-empty-msg">No facts indexed yet. Exact codes, named entities, and state updates are extracted automatically as you chat.</div>
+          </div>
+        </section>
+
+        <!-- Tab 3: Interactive Live Memory Search -->
+        <section class="ember-pane" id="ember-pane-search" hidden>
+          <form class="ember-search-bar" id="ember-search-form">
+            <input
+              type="text"
+              id="ember-search-input"
+              class="studio-input"
+              placeholder="Query archived conversation by meaning or keywords (e.g., launch code, KV-cache, raft)..."
+            />
+            <button type="submit" class="run-btn sm">Search</button>
+          </form>
+          <div class="ember-search-meta" id="ember-search-meta">Enter a query to run Ember v4 hybrid INT8 semantic + BM25 retrieval across all turns.</div>
+          <div class="ember-search-results" id="ember-search-results"></div>
+        </section>
       </div>
     </div>
   </div>

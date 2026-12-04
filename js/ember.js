@@ -1,0 +1,1462 @@
+/* ==========================================================================
+   js/ember.js
+   - Ember v4 Hierarchical Concept Memory & Dynamic World-State Ledger
+   - Faithfully ports Neuronlab Ember v4's 3-pillar architecture to the browser:
+     1) Pillar 1: Hybrid Dense INT8 (local subword-hash / Gemini INT8 / optional
+        local CUDA Ember v4 server) + Stemmed BM25/IDF + info_density retrieval
+        with +-N scene-window expansion
+     2) Pillar 2: Query-Ranked Two-Tier Dynamic Fact Ledger + Deterministic
+        Scanner (EXACT specs/codes/quotes, ENTITY origin lock, strict
+        subject-only [STATE:] flips with figurative "drowned by/out" guard)
+     3) Pillar 3: Unidirectional Protected-Entity Typo Lock + Tier-2A Canonical
+        Origin Anchor Sink + O(1) incremental turn indexing for 1M+ token chats
+   ========================================================================== */
+(function (global) {
+  "use strict";
+
+  const AIStudio = (global.AIStudio = global.AIStudio || {});
+
+  const STOPWORDS = new Set([
+    "a","an","the","and","or","but","if","then","else","when","at","by","for","with",
+    "about","against","between","into","through","during","before","after","above","below",
+    "to","from","up","down","in","out","on","off","over","under","again","further","once",
+    "here","there","where","why","how","all","any","both","each","few","more","most","other",
+    "some","such","no","nor","not","only","own","same","so","than","too","very","can","will",
+    "just","should","now","is","are","was","were","be","been","being","have","has","had",
+    "do","does","did","would","could","shall","may","might","must","this","that","these",
+    "those","i","me","my","myself","we","our","you","your","he","him","his","she","her",
+    "it","its","they","them","their","what","which","who","whom","as","of","also","while",
+    "because","however","although","though","still","even","well","much","many","make","made",
+    "like","one","two","three","first","second","new","use","used","using","get","got","set"
+  ]);
+
+  const GENERIC_CAPS = new Set([
+    "The","This","That","These","Those","There","Here","When","Where","While","After","Before",
+    "Because","Although","However","Meanwhile","Instead","Finally","First","Second","Third",
+    "Chapter","Section","Turn","User","Model","Gemini","Note","Summary","Analysis","System",
+    "Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday",
+    "January","February","March","April","May","June","July","August","September","October","November","December",
+    "Yes","No","Not","All","Any","Some","Many","Most","Each","Every","Both","Few","More","Other",
+    "What","Which","Who","Why","How","From","Into","Over","Under","With","Without","Within","Between",
+    "During","Through","Across","Behind","Beyond","Around","Toward","Towards","Against","Among",
+    "But","And","For","Nor","Yet","Once","Until","Unless","Since","Whereas","Therefore","Thus","Hence"
+  ]);
+
+  const LOCAL_VEC_DIM = 256; // Compact 256-D INT8 semantic vector per page (~256 B/page)
+
+  /* ========================================================================
+     WebGPU Compute Accelerator for Ember v4 Packed INT8 Cosine Scoring
+     - Packs 4x INT8 coordinates per u32 (exact 4x VRAM savings on browser GPU)
+     - Incremental buffer upload (O(delta) per turn) + automatic CPU fallback
+     ======================================================================== */
+  const WGSL_PACKED_INT8_DOT = /* wgsl */ `
+    struct Params {
+      num_pages : u32,
+      vec4_dim  : u32,
+      _pad0     : u32,
+      _pad1     : u32,
+    };
+
+    @group(0) @binding(0) var<uniform> params : Params;
+    @group(0) @binding(1) var<storage, read> query_vec : array<vec4<f32>>;
+    @group(0) @binding(2) var<storage, read> packed_pages : array<u32>;
+    @group(0) @binding(3) var<storage, read> page_scales : array<f32>;
+    @group(0) @binding(4) var<storage, read_write> out_scores : array<f32>;
+
+    @compute @workgroup_size(64)
+    fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+      let pid = gid.x;
+      if (pid >= params.num_pages) {
+        return;
+      }
+      let words = params.vec4_dim;
+      let base = pid * words;
+      var acc : f32 = 0.0;
+      for (var w : u32 = 0u; w < words; w = w + 1u) {
+        let p = bitcast<i32>(packed_pages[base + w]);
+        let v = vec4<f32>(
+          f32(extractBits(p, 0u, 8u)),
+          f32(extractBits(p, 8u, 8u)),
+          f32(extractBits(p, 16u, 8u)),
+          f32(extractBits(p, 24u, 8u))
+        );
+        acc = acc + dot(query_vec[w], v);
+      }
+      out_scores[pid] = acc * page_scales[pid];
+    }
+  `;
+
+  class EmberWebGPU {
+    constructor() {
+      this.device = null;
+      this.pipeline = null;
+      this.adapterName = "";
+      this.initPromise = null;
+      this.error = null;
+      this.busy = Promise.resolve();
+    }
+
+    isSupported() {
+      return Boolean(typeof navigator !== "undefined" && navigator.gpu);
+    }
+
+    getStatus() {
+      return {
+        supported: this.isSupported(),
+        ready: Boolean(this.device && this.pipeline),
+        adapterName: this.adapterName,
+        error: this.error,
+      };
+    }
+
+    async init() {
+      if (this.device && this.pipeline) return true;
+      if (!this.isSupported()) {
+        this.error = "navigator.gpu unavailable";
+        return false;
+      }
+      if (this.initPromise) return this.initPromise;
+
+      this.initPromise = (async () => {
+        try {
+          const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+          if (!adapter) {
+            this.error = "No WebGPU adapter found";
+            return false;
+          }
+          const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo().catch(() => null) : null);
+          this.adapterName =
+            (info && (info.description || info.device || info.architecture || info.vendor)) ||
+            "WebGPU Adapter";
+
+          const device = await adapter.requestDevice();
+          device.lost.then(() => {
+            this.device = null;
+            this.pipeline = null;
+            this.initPromise = null;
+          });
+
+          const module = device.createShaderModule({ code: WGSL_PACKED_INT8_DOT });
+          const pipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: { module, entryPoint: "main" },
+          });
+
+          this.device = device;
+          this.pipeline = pipeline;
+          this.error = null;
+          return true;
+        } catch (err) {
+          this.error = err?.message || "WebGPU init failed";
+          this.device = null;
+          this.pipeline = null;
+          return false;
+        }
+      })();
+      return this.initPromise;
+    }
+
+    destroySessionState(state) {
+      if (!state) return;
+      try {
+        state.packedBuf?.destroy();
+        state.scaleBuf?.destroy();
+        state.outBuf?.destroy();
+        state.readBuf?.destroy();
+        state.queryBuf?.destroy();
+        state.paramsBuf?.destroy();
+      } catch {
+        // Ignore already-destroyed buffers
+      }
+    }
+
+    /**
+     * Scores `queryVec` (Float32Array of length D, multiple of 4) against all
+     * packed INT8 page vectors in `pages` on the GPU.
+     * Incrementally uploads only newly added pages since the last dispatch.
+     */
+    async scorePages(index, queryVec, useDense = false) {
+      const ready = await this.init();
+      if (!ready || !this.device || !this.pipeline) return null;
+
+      const N = index.pages.length;
+      const dim = queryVec.length;
+      if (N === 0 || dim === 0 || (dim & 3) !== 0) return null;
+
+      // Serialize GPU readback per device to prevent overlapping mapAsync on shared state
+      let release;
+      const prev = this.busy;
+      this.busy = new Promise((r) => (release = r));
+      await prev;
+
+      try {
+        const device = this.device;
+        const wordsPerPage = dim >>> 2;
+        const stateKey = useDense ? "_gpuDense" : "_gpuLocal";
+        let st = index[stateKey];
+
+        // Reallocate storage buffers if uninitialized, dim changed, or capacity exceeded
+        if (!st || st.dim !== dim || st.capacity < N || st.uploadedCount > N) {
+          this.destroySessionState(st);
+          const cap = Math.max(64, 1 << Math.ceil(Math.log2(Math.max(64, N))));
+          const U = global.GPUBufferUsage;
+          const packedBuf = device.createBuffer({
+            size: cap * wordsPerPage * 4,
+            usage: U.STORAGE | U.COPY_DST,
+          });
+          const scaleBuf = device.createBuffer({
+            size: cap * 4,
+            usage: U.STORAGE | U.COPY_DST,
+          });
+          const outBuf = device.createBuffer({
+            size: cap * 4,
+            usage: U.STORAGE | U.COPY_SRC,
+          });
+          const readBuf = device.createBuffer({
+            size: cap * 4,
+            usage: U.MAP_READ | U.COPY_DST,
+          });
+          const queryBuf = device.createBuffer({
+            size: dim * 4,
+            usage: U.STORAGE | U.COPY_DST,
+          });
+          const paramsBuf = device.createBuffer({
+            size: 16,
+            usage: U.UNIFORM | U.COPY_DST,
+          });
+          const bindGroup = device.createBindGroup({
+            layout: this.pipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: paramsBuf } },
+              { binding: 1, resource: { buffer: queryBuf } },
+              { binding: 2, resource: { buffer: packedBuf } },
+              { binding: 3, resource: { buffer: scaleBuf } },
+              { binding: 4, resource: { buffer: outBuf } },
+            ],
+          });
+          st = {
+            dim,
+            capacity: cap,
+            uploadedCount: 0,
+            packedBuf,
+            scaleBuf,
+            outBuf,
+            readBuf,
+            queryBuf,
+            paramsBuf,
+            bindGroup,
+          };
+          index[stateKey] = st;
+        }
+
+        // Incremental O(delta) upload of newly added pages
+        const start = st.uploadedCount;
+        if (start < N) {
+          const delta = N - start;
+          const packedChunk = new Uint32Array(delta * wordsPerPage);
+          const scaleChunk = new Float32Array(delta);
+          for (let i = 0; i < delta; i++) {
+            const pg = index.pages[start + i];
+            const qv = useDense ? pg.denseQ : pg.qVec;
+            const sc = useDense ? pg.denseScale : pg.scale;
+            if (qv && qv.length === dim) {
+              const u32View = new Uint32Array(qv.buffer, qv.byteOffset, wordsPerPage);
+              packedChunk.set(u32View, i * wordsPerPage);
+              scaleChunk[i] = sc;
+            }
+          }
+          device.queue.writeBuffer(st.packedBuf, start * wordsPerPage * 4, packedChunk);
+          device.queue.writeBuffer(st.scaleBuf, start * 4, scaleChunk);
+          st.uploadedCount = N;
+        }
+
+        // Upload query vector & uniforms
+        device.queue.writeBuffer(st.queryBuf, 0, queryVec);
+        device.queue.writeBuffer(st.paramsBuf, 0, new Uint32Array([N, wordsPerPage, 0, 0]));
+
+        // Encode compute dispatch + staging copy
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(this.pipeline);
+        pass.setBindGroup(0, st.bindGroup);
+        pass.dispatchWorkgroups(Math.ceil(N / 64));
+        pass.end();
+        encoder.copyBufferToBuffer(st.outBuf, 0, st.readBuf, 0, N * 4);
+        device.queue.submit([encoder.finish()]);
+
+        await st.readBuf.mapAsync(global.GPUMapMode.READ, 0, N * 4);
+        const mapped = st.readBuf.getMappedRange(0, N * 4);
+        const result = new Float32Array(mapped.slice(0));
+        st.readBuf.unmap();
+        return result;
+      } catch (err) {
+        this.error = err?.message || "WebGPU dispatch error";
+        return null;
+      } finally {
+        release();
+      }
+    }
+  }
+
+  const emberWebGPU = new EmberWebGPU();
+
+  function estimateTokens(text) {
+    if (!text) return 0;
+    if (AIStudio.Markdown && AIStudio.Markdown.estimateTokensFast) {
+      return AIStudio.Markdown.estimateTokensFast(text);
+    }
+    return Math.ceil(text.length / 3.85);
+  }
+
+  // FNV-1a 32-bit hash (fast, deterministic)
+  function fnv1a32(str, seed = 2166136261) {
+    let h = seed >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+
+  // Lightweight Porter-style English stemmer (matches Neuronlab lexical stemmer behavior)
+  function stemToken(raw) {
+    let w = raw.toLowerCase();
+    if (w.length <= 3) return w;
+    if (w.endsWith("ies") && w.length > 4) return w.slice(0, -3) + "y";
+    if (w.endsWith("sses") && w.length > 5) return w.slice(0, -2);
+    if (w.endsWith("ing") && w.length > 5) w = w.slice(0, -3);
+    else if (w.endsWith("tion") && w.length > 6) w = w.slice(0, -4) + "t";
+    else if (w.endsWith("ment") && w.length > 6) w = w.slice(0, -4);
+    else if (w.endsWith("ness") && w.length > 6) w = w.slice(0, -4);
+    else if (w.endsWith("ed") && w.length > 4) w = w.slice(0, -2);
+    else if (w.endsWith("ly") && w.length > 4) w = w.slice(0, -2);
+    else if (w.endsWith("es") && w.length > 4 && !w.endsWith("ses")) w = w.slice(0, -2);
+    else if (w.endsWith("s") && w.length > 3 && !w.endsWith("ss") && !w.endsWith("us")) w = w.slice(0, -1);
+    return w;
+  }
+
+  function extractLexicalTerms(text) {
+    if (!text) return [];
+    const matches = text.match(/[A-Za-z0-9][A-Za-z0-9_\-.\/#]{1,40}/g);
+    if (!matches) return [];
+    const out = [];
+    for (let i = 0; i < matches.length; i++) {
+      const tok = matches[i].replace(/^[._\-\/]+|[._\-\/]+$/g, "");
+      if (tok.length < 2) continue;
+      const lower = tok.toLowerCase();
+      if (STOPWORDS.has(lower)) continue;
+      const stemmed = /[0-9_\-\/]/.test(tok) ? lower : stemToken(lower);
+      if (stemmed.length >= 2) out.push(stemmed);
+    }
+    return out;
+  }
+
+  // Compute explicit z_meta.info_density in [0, 1] (proper nouns, specs/numbers, quotes, rare terms)
+  function computeInfoDensity(text, terms) {
+    if (!text) return 0;
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    const wc = Math.max(1, words.length);
+    const uniqueRatio = Math.min(1, new Set(terms).size / Math.max(4, wc));
+    const numHits = (text.match(/\b\d+(?:[.,:\-]\d+)*(?:%|ms|s|kb|mb|gb|tb|km|m|ft|kg|hz|v|w)?\b/gi) || []).length;
+    const codeHits = (text.match(/\b[A-Z]{2,}[A-Z0-9\-_]{1,}\b|\b\d{2,}-[A-Za-z0-9]+\b/g) || []).length;
+    const quoteHits = (text.match(/"[^"\n]{4,80}"|'[^'\n]{4,80}'|`[^`\n]{2,60}`/g) || []).length;
+    const capHits = (text.match(/\b[A-Z][a-z]{2,}\b/g) || []).length;
+    const signal =
+      0.38 * uniqueRatio +
+      0.24 * Math.min(1, (numHits + codeHits * 2) / 5) +
+      0.20 * Math.min(1, quoteHits / 3) +
+      0.18 * Math.min(1, capHits / Math.max(6, wc * 0.35));
+    return Math.max(0.05, Math.min(1.0, signal));
+  }
+
+  // Local subword + stemmed-term signed random-projection embedding (unit normalized FP32)
+  function encodeLocalFloat(text, terms) {
+    const v = new Float32Array(LOCAL_VEC_DIM);
+    if (!terms || terms.length === 0) return v;
+
+    const tf = new Map();
+    for (let i = 0; i < terms.length; i++) {
+      tf.set(terms[i], (tf.get(terms[i]) || 0) + 1);
+    }
+
+    for (const [term, count] of tf.entries()) {
+      const w = 1.0 + Math.log(count);
+      // 2 signed hashes per stemmed word (semantic token identity)
+      const h1 = fnv1a32(term, 2166136261);
+      const h2 = fnv1a32(term, 2654435761);
+      v[h1 & (LOCAL_VEC_DIM - 1)] += (h1 & 256 ? 1 : -1) * w * 1.4;
+      v[h2 & (LOCAL_VEC_DIM - 1)] += (h2 & 512 ? 1 : -1) * w * 1.1;
+
+      // Character 3-grams for morphological/fuzzy/typo resilience
+      if (term.length >= 4) {
+        const padded = `^${term}$`;
+        const gw = w * 0.35;
+        for (let k = 0; k <= padded.length - 3; k++) {
+          const tri = padded.slice(k, k + 3);
+          const ht = fnv1a32(tri, 374761393);
+          v[ht & (LOCAL_VEC_DIM - 1)] += (ht & 256 ? 1 : -1) * gw;
+        }
+      }
+    }
+
+    // Also hash adjacent term bigrams for phrase fidelity
+    for (let i = 0; i + 1 < terms.length && i < 96; i++) {
+      const bi = `${terms[i]}_${terms[i + 1]}`;
+      const hb = fnv1a32(bi, 668265263);
+      v[hb & (LOCAL_VEC_DIM - 1)] += (hb & 256 ? 1 : -1) * 0.85;
+    }
+
+    let ss = 0;
+    for (let d = 0; d < LOCAL_VEC_DIM; d++) ss += v[d] * v[d];
+    const inv = 1.0 / Math.sqrt(ss + 1e-12);
+    for (let d = 0; d < LOCAL_VEC_DIM; d++) v[d] *= inv;
+    return v;
+  }
+
+  // Symmetric INT8 quantization (exact Ember Memory INT8 format: ~1 byte/dim!)
+  function quantizeInt8(vec) {
+    let maxAbs = 1e-8;
+    for (let i = 0; i < vec.length; i++) {
+      const a = Math.abs(vec[i]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    const scale = maxAbs / 127.0;
+    const inv = 127.0 / maxAbs;
+    const q = new Int8Array(vec.length);
+    for (let i = 0; i < vec.length; i++) {
+      const val = Math.round(vec[i] * inv);
+      q[i] = val > 127 ? 127 : val < -127 ? -127 : val;
+    }
+    return { q, scale };
+  }
+
+  // Levenshtein distance <= 1 check for Unidirectional Protected-Entity Typo Lock
+  function isEditDistanceOne(a, b) {
+    if (a === b) return false;
+    const la = a.length;
+    const lb = b.length;
+    if (Math.abs(la - lb) > 1 || Math.min(la, lb) < 4) return false;
+    let i = 0, j = 0, edits = 0;
+    while (i < la && j < lb) {
+      if (a[i] === b[j]) {
+        i++;
+        j++;
+      } else {
+        edits++;
+        if (edits > 1) return false;
+        if (la > lb) i++;
+        else if (lb > la) j++;
+        else { i++; j++; }
+      }
+    }
+    if (i < la || j < lb) edits++;
+    return edits === 1;
+  }
+
+  // Split a turn into ~128-token (~500-char) sentence-aware pages
+  function sliceTurnIntoPages(text, targetChars = 520) {
+    const clean = (text || "").trim();
+    if (!clean) return [];
+    if (clean.length <= targetChars * 1.25) return [clean];
+
+    const pages = [];
+    const paras = clean.split(/\n{2,}/);
+    let buf = "";
+
+    const flushBuf = () => {
+      const trimmed = buf.trim();
+      if (trimmed) pages.push(trimmed);
+      buf = "";
+    };
+
+    for (let p = 0; p < paras.length; p++) {
+      const para = paras[p].trim();
+      if (!para) continue;
+      if (buf.length + para.length + 2 <= targetChars * 1.2) {
+        buf = buf ? `${buf}\n\n${para}` : para;
+        continue;
+      }
+      if (buf) flushBuf();
+      if (para.length <= targetChars * 1.25) {
+        buf = para;
+        continue;
+      }
+      // Split long paragraph along sentence boundaries
+      const sents = para.match(/[^.!?\n]+(?:[.!?]+|\n|$)/g) || [para];
+      for (let s = 0; s < sents.length; s++) {
+        const seg = sents[s].trim();
+        if (!seg) continue;
+        if (seg.length > targetChars * 1.35) {
+          if (buf) flushBuf();
+          for (let off = 0; off < seg.length; off += targetChars) {
+            pages.push(seg.slice(off, off + targetChars).trim());
+          }
+          continue;
+        }
+        if (buf.length + seg.length + 1 > targetChars * 1.15) {
+          flushBuf();
+        }
+        buf = buf ? `${buf} ${seg}` : seg;
+      }
+    }
+    if (buf) flushBuf();
+    return pages;
+  }
+
+  /* ========================================================================
+     Ember v4 Session Index (Incremental, Zero-Lag even at 1M+ tokens)
+     ======================================================================== */
+  class EmberSessionIndex {
+    constructor(sessionId) {
+      this.sessionId = sessionId;
+      this.indexedTurnSig = ""; // tracks turn count + last turn id/version
+      this.indexedTurnCount = 0;
+      this.pages = [];          // { id, turnIndex, role, text, tokens, terms, tf, qVec, scale, density, originSalience, denseQ, denseScale }
+      this.lexIndex = new Map();// term -> Uint32Array / Array of page indices
+      this.docFreq = new Map(); // term -> count of pages
+      this.vecSum = new Float64Array(LOCAL_VEC_DIM);
+      this.totalTokens = 0;
+      this.denseDim = 0;
+      this.denseSum = null;
+
+      // Pillar 2 & 3: World-State Fact Ledger & Unidirectional Protected-Entity Typo Lock
+      this.facts = [];          // { id, category, key, value, sourceTurn, pinned, manual, terms, qVec, scale }
+      this.factKeyMap = new Map();
+      this.protectedEntities = new Set(); // Opening-source immutable proper nouns
+      this.entityFreq = new Map();
+      this.seenSentHashes = new Set();
+      this.lastQueryMeta = null;
+      this._gpuLocal = null;
+      this._gpuDense = null;
+    }
+
+    reset() {
+      emberWebGPU.destroySessionState(this._gpuLocal);
+      emberWebGPU.destroySessionState(this._gpuDense);
+      this._gpuLocal = null;
+      this._gpuDense = null;
+      this.indexedTurnSig = "";
+      this.indexedTurnCount = 0;
+      this.pages = [];
+      this.lexIndex.clear();
+      this.docFreq.clear();
+      this.vecSum.fill(0);
+      this.totalTokens = 0;
+      this.denseDim = 0;
+      this.denseSum = null;
+      this.facts = this.facts.filter((f) => f.manual);
+      this.factKeyMap.clear();
+      for (let i = 0; i < this.facts.length; i++) {
+        this.factKeyMap.set(`${this.facts[i].category}:${this.facts[i].key.toLowerCase()}`, i);
+      }
+      this.protectedEntities.clear();
+      this.entityFreq.clear();
+      this.seenSentHashes.clear();
+    }
+
+    syncFromSession(session) {
+      if (!session || !Array.isArray(session.turns)) return 0;
+      const turns = session.turns.filter((t) => !t.streaming && (t.content || "").trim().length > 0);
+
+      // Detect edits or deletions in previously indexed turns
+      if (turns.length < this.indexedTurnCount) {
+        this.reset();
+      } else if (this.indexedTurnCount > 0) {
+        const lastPrev = turns[this.indexedTurnCount - 1];
+        const sig = `${lastPrev.id}:${lastPrev.version || 0}`;
+        if (sig !== this.indexedTurnSig) {
+          this.reset();
+        }
+      }
+
+      // Restore any persisted manual facts from session
+      if (Array.isArray(session.emberManualFacts)) {
+        for (const mf of session.emberManualFacts) {
+          const mapKey = `${mf.category}:${mf.key.toLowerCase()}`;
+          if (!this.factKeyMap.has(mapKey)) {
+            this._upsertFact(mf.category, mf.key, mf.value, mf.sourceTurn || 0, true, true, mf.id);
+          }
+        }
+      }
+
+      const startIdx = this.indexedTurnCount;
+      let addedPages = 0;
+      for (let ti = startIdx; ti < turns.length; ti++) {
+        addedPages += this._ingestTurn(turns[ti], ti);
+      }
+
+      this.indexedTurnCount = turns.length;
+      if (turns.length > 0) {
+        const last = turns[turns.length - 1];
+        this.indexedTurnSig = `${last.id}:${last.version || 0}`;
+      } else {
+        this.indexedTurnSig = "";
+      }
+      return addedPages;
+    }
+
+    _ingestTurn(turn, turnIndex) {
+      const chunks = sliceTurnIntoPages(turn.content, 520);
+      const isOpeningSource = turnIndex < 2;
+      let added = 0;
+
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const text = chunks[ci];
+        // Dedup exact repeated boilerplate pages in stress/long sessions
+        const h = fnv1a32(text.slice(0, 220) + "|" + text.length);
+        const isDup = this.seenSentHashes.has(h) && chunks.length > 2;
+        if (!isDup) this.seenSentHashes.add(h);
+
+        const terms = extractLexicalTerms(text);
+        const tf = new Map();
+        for (let k = 0; k < terms.length; k++) {
+          tf.set(terms[k], (tf.get(terms[k]) || 0) + 1);
+        }
+        const fvec = encodeLocalFloat(text, terms);
+        const { q, scale } = quantizeInt8(fvec);
+        for (let d = 0; d < LOCAL_VEC_DIM; d++) {
+          this.vecSum[d] += q[d] * scale;
+        }
+
+        const tokens = estimateTokens(text);
+        const density = computeInfoDensity(text, terms);
+        const pageIdx = this.pages.length;
+
+        // First-mention canonical entity salience (Tier-2A Origin Sink)
+        const properNouns = this._extractProperNouns(text);
+        let newEntities = 0;
+        for (const ent of properNouns) {
+          if (isOpeningSource) {
+            this.protectedEntities.add(ent);
+          }
+          const prevCount = this.entityFreq.get(ent) || 0;
+          this.entityFreq.set(ent, prevCount + 1);
+          if (prevCount === 0) newEntities++;
+        }
+        const originSalience =
+          (isOpeningSource ? 0.55 : 0.0) +
+          Math.min(0.45, newEntities * 0.12) +
+          density * 0.35;
+
+        this.pages.push({
+          id: pageIdx,
+          turnIndex,
+          turnId: turn.id,
+          role: turn.role,
+          text,
+          tokens,
+          terms,
+          tf,
+          qVec: q,
+          scale,
+          density,
+          originSalience,
+          denseQ: null,
+          denseScale: 0,
+        });
+
+        for (const term of tf.keys()) {
+          let list = this.lexIndex.get(term);
+          if (!list) {
+            list = [];
+            this.lexIndex.set(term, list);
+          }
+          list.push(pageIdx);
+          this.docFreq.set(term, (this.docFreq.get(term) || 0) + 1);
+        }
+
+        this.totalTokens += tokens;
+        added++;
+
+        // Deterministic Pillar 2 Fact Scanner (skip synthetic boilerplate floods after 250 auto facts)
+        if (!isDup && this.facts.length < 320) {
+          this._scanDeterministicFacts(text, turnIndex, isOpeningSource);
+        }
+      }
+      return added;
+    }
+
+    _extractProperNouns(text) {
+      const out = [];
+      const re = /\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\b/g;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const phrase = m[1];
+        if (GENERIC_CAPS.has(phrase)) continue;
+        const firstWord = phrase.split(/\s+/)[0];
+        if (GENERIC_CAPS.has(firstWord) && !phrase.includes(" ")) continue;
+        out.push(phrase);
+      }
+      return out;
+    }
+
+    _isTypoOfProtectedEntity(name) {
+      if (this.protectedEntities.has(name)) return false;
+      for (const prot of this.protectedEntities) {
+        if (isEditDistanceOne(name, prot)) return true;
+      }
+      return false;
+    }
+
+    _upsertFact(category, key, value, sourceTurn, pinned = false, manual = false, customId = null) {
+      const cleanKey = (key || "").trim().slice(0, 64);
+      const cleanVal = (value || "").trim().replace(/\s+/g, " ").slice(0, 220);
+      if (!cleanKey || !cleanVal) return null;
+
+      // Unidirectional Protected-Entity Typo Lock (never promote a 1-edit typo of an opening canon entity!)
+      if (!manual && category !== "EXACT" && this._isTypoOfProtectedEntity(cleanKey)) {
+        return null;
+      }
+
+      const mapKey = `${category}:${cleanKey.toLowerCase()}`;
+      const existingIdx = this.factKeyMap.get(mapKey);
+      const fullText = `${cleanKey}: ${cleanVal}`;
+      const terms = extractLexicalTerms(fullText);
+      const fvec = encodeLocalFloat(fullText, terms);
+      const { q, scale } = quantizeInt8(fvec);
+
+      if (existingIdx !== undefined) {
+        const cur = this.facts[existingIdx];
+        if (cur.manual && !manual) return cur; // Never overwrite user-pinned fact automatically
+        if (category === "STATE") {
+          cur.value = cleanVal;
+          cur.sourceTurn = sourceTurn;
+          cur.terms = terms;
+          cur.qVec = q;
+          cur.scale = scale;
+        } else if (manual) {
+          cur.value = cleanVal;
+          cur.pinned = pinned;
+          cur.terms = terms;
+          cur.qVec = q;
+          cur.scale = scale;
+        }
+        return cur;
+      }
+
+      const fact = {
+        id: customId || `f_${Date.now().toString(36)}_${this.facts.length}`,
+        category,
+        key: cleanKey,
+        value: cleanVal,
+        sourceTurn,
+        pinned: Boolean(pinned || manual || category === "EXACT"),
+        manual: Boolean(manual),
+        terms,
+        qVec: q,
+        scale,
+      };
+      this.factKeyMap.set(mapKey, this.facts.length);
+      this.facts.push(fact);
+      return fact;
+    }
+
+    _scanDeterministicFacts(text, turnIndex, isOpeningSource) {
+      // 1) EXACT: Serial/launch codes, alphanumeric IDs, explicit specifications, quoted verbatim rules
+      const codeRe = /\b([A-Za-z][A-Za-z0-9 _-]{2,28})\s*(?:is|=|:)\s*([A-Z0-9][A-Za-z0-9\-_.:\/]{3,36})\b/g;
+      let m;
+      while ((m = codeRe.exec(text)) !== null) {
+        const lhs = m[1].trim();
+        const rhs = m[2].trim();
+        if (/\d/.test(rhs) && !/^(http|https|19|20\d\d$)/i.test(rhs)) {
+          this._upsertFact("EXACT", lhs, `${lhs} = ${rhs}`, turnIndex, true, false);
+        }
+      }
+
+      const specRe = /\b([A-Za-z][A-Za-z0-9 _-]{2,28})\s*(?:is|was|equals|measures|set to|at)\s*(\$?\d+(?:[.,]\d+)?\s*(?:%|ms|s|sec|min|hr|kb|mb|gb|tb|km|m|meters|ft|kg|tons|knots|deg|°C|°F|tokens|tok\/s|MiB|GiB)\b)/gi;
+      while ((m = specRe.exec(text)) !== null) {
+        const lhs = m[1].trim();
+        const rhs = m[2].trim();
+        if (lhs.length >= 3 && !STOPWORDS.has(lhs.toLowerCase())) {
+          this._upsertFact("EXACT", lhs, `${lhs}: ${rhs}`, turnIndex, isOpeningSource, false);
+        }
+      }
+
+      // 2) STATE: Strict subject-only state flips with Ember v4 figurative "drowned by/out" guard!
+      const sents = text.match(/[^.!?\n]+[.!?\n]?/g) || [];
+      const stateRe = /\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\s+(?:was\s+)?(killed|died|dead|destroyed|sank|lost|abandoned|captured|arrested|retired|deprecated|replaced|disabled|offline|collapsed|drowned)\b([^.!?\n]{0,70})/g;
+      for (let i = 0; i < sents.length; i++) {
+        const sent = sents[i].trim();
+        if (sent.length < 12 || sent.length > 260) continue;
+        let sm;
+        stateRe.lastIndex = 0;
+        while ((sm = stateRe.exec(sent)) !== null) {
+          const subj = sm[1].trim();
+          const verb = sm[2].toLowerCase();
+          const tail = (sm[3] || "").trim();
+          if (GENERIC_CAPS.has(subj)) continue;
+          // Figurative "drowned by/out/in noise" exclusion (exact Ember v4 guard!)
+          if (verb === "drowned" && /^(by|out|in\s+(?:the\s+)?(?:noise|sound|roar|thunder|rain|crowd|static))/i.test(tail)) {
+            continue;
+          }
+          this._upsertFact("STATE", subj, `[STATE: ${verb}] ${sent.slice(0, 160)}`, turnIndex, true, false);
+        }
+      }
+
+      // 3) ENTITY: Opening-source or explicitly defined canonical entities ("X is a/the ...")
+      const defRe = /\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\s+(?:is|was)\s+(?:a|an|the)\s+([^.!?\n]{6,95})/g;
+      while ((m = defRe.exec(text)) !== null) {
+        const ent = m[1].trim();
+        const desc = m[2].trim();
+        if (GENERIC_CAPS.has(ent)) continue;
+        if (isOpeningSource || (this.entityFreq.get(ent) || 0) >= 2) {
+          this._upsertFact("ENTITY", ent, `${ent} is ${desc}`, turnIndex, isOpeningSource, false);
+        }
+      }
+    }
+
+    // Optional dense Gemini INT8 embeddings for pages missing denseQ (batched, bounded)
+    async ensureGeminiDenseEmbeddings(apiKey, maxNewPages = 48, signal = null) {
+      if (!apiKey) return 0;
+      const missing = [];
+      for (let i = this.pages.length - 1; i >= 0 && missing.length < maxNewPages; i--) {
+        if (!this.pages[i].denseQ) missing.push(this.pages[i]);
+      }
+      if (missing.length === 0) return 0;
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents?key=${encodeURIComponent(apiKey)}`;
+      const requests = missing.map((p) => ({
+        model: "models/gemini-embedding-001",
+        content: { parts: [{ text: p.text.slice(0, 1200) }] },
+        outputDimensionality: 768,
+      }));
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requests }),
+        signal,
+      });
+      if (!res.ok) return 0;
+      const data = await res.json();
+      const embs = data.embeddings || [];
+      let count = 0;
+      for (let i = 0; i < embs.length && i < missing.length; i++) {
+        const vals = embs[i]?.values;
+        if (!Array.isArray(vals) || vals.length === 0) continue;
+        const fv = new Float32Array(vals);
+        let ss = 0;
+        for (let d = 0; d < fv.length; d++) ss += fv[d] * fv[d];
+        const inv = 1.0 / Math.sqrt(ss + 1e-12);
+        for (let d = 0; d < fv.length; d++) fv[d] *= inv;
+        const { q, scale } = quantizeInt8(fv);
+        missing[i].denseQ = q;
+        missing[i].denseScale = scale;
+        if (!this.denseSum || this.denseDim !== fv.length) {
+          this.denseDim = fv.length;
+          this.denseSum = new Float64Array(fv.length);
+        }
+        for (let d = 0; d < fv.length; d++) this.denseSum[d] += q[d] * scale;
+        count++;
+      }
+      return count;
+    }
+
+    async embedGeminiQuery(queryText, apiKey, signal = null) {
+      if (!apiKey || !queryText) return null;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "models/gemini-embedding-001",
+          content: { parts: [{ text: queryText.slice(0, 1200) }] },
+          outputDimensionality: 768,
+        }),
+        signal,
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const vals = data?.embedding?.values;
+      if (!Array.isArray(vals) || vals.length === 0) return null;
+      const fv = new Float32Array(vals);
+      let ss = 0;
+      for (let d = 0; d < fv.length; d++) ss += fv[d] * fv[d];
+      const inv = 1.0 / Math.sqrt(ss + 1e-12);
+      for (let d = 0; d < fv.length; d++) fv[d] *= inv;
+      return fv;
+    }
+
+    // Helper: prepare mean-centered query + BM25 lexical scores
+    _prepareQuery(queryText) {
+      const N = this.pages.length;
+      const qTerms = extractLexicalTerms(queryText);
+      const qLocal = encodeLocalFloat(queryText, qTerms);
+
+      // Mean-center query vector (z - mu) to prevent anisotropy bias (exact Ember v4 trick!)
+      const invN = 1.0 / Math.max(1, N);
+      const qCentered = new Float32Array(LOCAL_VEC_DIM);
+      let qNormSq = 0;
+      for (let d = 0; d < LOCAL_VEC_DIM; d++) {
+        const val = qLocal[d] - this.vecSum[d] * invN * 0.25;
+        qCentered[d] = val;
+        qNormSq += val * val;
+      }
+      const qInv = 1.0 / Math.sqrt(qNormSq + 1e-12);
+      for (let d = 0; d < LOCAL_VEC_DIM; d++) qCentered[d] *= qInv;
+
+      // Fast BM25 / IDF lexical scoring via inverted index
+      const lexScores = new Float32Array(N);
+      let maxLex = 1e-6;
+      const uniqueQ = new Set(qTerms);
+      for (const term of uniqueQ) {
+        const postings = this.lexIndex.get(term);
+        if (!postings) continue;
+        const df = this.docFreq.get(term) || postings.length;
+        const idf = Math.log(1.0 + (N - df + 0.5) / (df + 0.5));
+        for (let i = 0; i < postings.length; i++) {
+          const pid = postings[i];
+          const pg = this.pages[pid];
+          const tf = pg.tf.get(term) || 1;
+          const normTf = (tf * 2.2) / (tf + 1.2 * (0.35 + 0.65 * (pg.tokens / 128)));
+          lexScores[pid] += idf * normTf;
+          if (lexScores[pid] > maxLex) maxLex = lexScores[pid];
+        }
+      }
+      return { qCentered, lexScores, maxLex };
+    }
+
+    _finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, computeDevice) {
+      const N = this.pages.length;
+      const topK = Math.max(1, opts.topK || 4);
+      const excludeMinTurn = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
+      const expandNeighbors = opts.expandNeighbors !== undefined ? opts.expandNeighbors : 2;
+      const densityWeight = opts.densityWeight !== undefined ? opts.densityWeight : 0.05;
+      const lexicalWeight = opts.lexicalWeight !== undefined ? opts.lexicalWeight : 0.42;
+
+      const scored = [];
+      for (let i = 0; i < N; i++) {
+        const pg = this.pages[i];
+        if (pg.turnIndex >= excludeMinTurn) continue;
+        const semCos = semScores[i];
+        const lexNorm = lexScores[i] / maxLex;
+        const score =
+          (1.0 - lexicalWeight) * semCos +
+          lexicalWeight * lexNorm +
+          densityWeight * pg.density;
+        scored.push({
+          pageIdx: i,
+          score,
+          semCos,
+          lexNorm,
+          density: pg.density,
+        });
+      }
+
+      scored.sort((a, b) => b.score - a.score);
+
+      // Select topK non-overlapping scene centers, then expand +-expandNeighbors!
+      const chosen = [];
+      const covered = new Set();
+      for (let i = 0; i < scored.length && chosen.length < topK; i++) {
+        const cand = scored[i];
+        if (covered.has(cand.pageIdx)) continue;
+        const lo = Math.max(0, cand.pageIdx - expandNeighbors);
+        const hi = Math.min(N - 1, cand.pageIdx + expandNeighbors);
+        const parts = [];
+        for (let p = lo; p <= hi; p++) {
+          if (this.pages[p].turnIndex >= excludeMinTurn) continue;
+          covered.add(p);
+          parts.push(this.pages[p].text);
+        }
+        if (parts.length === 0) continue;
+        const center = this.pages[cand.pageIdx];
+        chosen.push({
+          pageIdx: cand.pageIdx,
+          turnIndex: center.turnIndex,
+          role: center.role,
+          spanStart: lo,
+          spanEnd: hi,
+          score: cand.score,
+          semCos: cand.semCos,
+          lexNorm: cand.lexNorm,
+          density: cand.density,
+          text: parts.join("\n"),
+        });
+      }
+
+      const queryMs = performance.now() - t0;
+      return { hits: chosen, queryMs, computeDevice };
+    }
+
+    // Synchronous CPU Hybrid Ember v4 Query
+    query(queryText, opts = {}) {
+      const t0 = performance.now();
+      const N = this.pages.length;
+      if (N === 0) return { hits: [], queryMs: 0, computeDevice: "CPU INT8" };
+
+      const denseQueryVec = opts.denseQueryVec || null;
+      const excludeMinTurn = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
+      const { qCentered, lexScores, maxLex } = this._prepareQuery(queryText);
+
+      const semScores = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const pg = this.pages[i];
+        if (pg.turnIndex >= excludeMinTurn) continue;
+        if (denseQueryVec && pg.denseQ && pg.denseQ.length === denseQueryVec.length) {
+          let dot = 0;
+          const qv = pg.denseQ;
+          for (let d = 0; d < qv.length; d++) dot += denseQueryVec[d] * qv[d];
+          semScores[i] = dot * pg.denseScale;
+        } else {
+          let dot = 0;
+          const qv = pg.qVec;
+          for (let d = 0; d < LOCAL_VEC_DIM; d++) dot += qCentered[d] * qv[d];
+          semScores[i] = dot * pg.scale;
+        }
+      }
+      return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, "CPU INT8");
+    }
+
+    // WebGPU-Accelerated Async Hybrid Ember v4 Query (with seamless CPU fallback)
+    async queryAsync(queryText, opts = {}) {
+      const t0 = performance.now();
+      const N = this.pages.length;
+      if (N === 0) return { hits: [], queryMs: 0, computeDevice: emberWebGPU.isSupported() ? "WebGPU Ready" : "CPU INT8" };
+
+      const useWebGPU = opts.useWebGPU !== false;
+      const denseQueryVec = opts.denseQueryVec || null;
+      const { qCentered, lexScores, maxLex } = this._prepareQuery(queryText);
+
+      let semScores = null;
+      let computeDevice = "CPU INT8";
+
+      if (useWebGPU && emberWebGPU.isSupported()) {
+        const hasAllDense = Boolean(denseQueryVec && this.denseDim === denseQueryVec.length && this.pages[0]?.denseQ);
+        const gpuScores = await emberWebGPU.scorePages(
+          this,
+          hasAllDense ? denseQueryVec : qCentered,
+          hasAllDense
+        );
+        if (gpuScores && gpuScores.length === N) {
+          semScores = gpuScores;
+          computeDevice = `WebGPU (${emberWebGPU.adapterName || "GPU"})`;
+        }
+      }
+
+      if (!semScores) {
+        const excludeMinTurn = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
+        semScores = new Float32Array(N);
+        for (let i = 0; i < N; i++) {
+          const pg = this.pages[i];
+          if (pg.turnIndex >= excludeMinTurn) continue;
+          if (denseQueryVec && pg.denseQ && pg.denseQ.length === denseQueryVec.length) {
+            let dot = 0;
+            const qv = pg.denseQ;
+            for (let d = 0; d < qv.length; d++) dot += denseQueryVec[d] * qv[d];
+            semScores[i] = dot * pg.denseScale;
+          } else {
+            let dot = 0;
+            const qv = pg.qVec;
+            for (let d = 0; d < LOCAL_VEC_DIM; d++) dot += qCentered[d] * qv[d];
+            semScores[i] = dot * pg.scale;
+          }
+        }
+      }
+
+      return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, computeDevice);
+    }
+
+    // Tier-2A Canonical Origin Anchors (earliest high-salience origin beats)
+    getCanonicalAnchors(maxChars = 1200, excludeMinTurn = Infinity) {
+      if (this.pages.length === 0 || maxChars <= 0) return [];
+      const cands = [];
+      const scanCap = Math.min(this.pages.length, 24);
+      for (let i = 0; i < scanCap; i++) {
+        const pg = this.pages[i];
+        if (pg.turnIndex >= excludeMinTurn) continue;
+        if (pg.originSalience >= 0.45) cands.push(pg);
+      }
+      cands.sort((a, b) => b.originSalience - a.originSalience);
+      const picked = [];
+      let chars = 0;
+      for (const pg of cands) {
+        if (chars + pg.text.length > maxChars && picked.length > 0) break;
+        picked.push(pg);
+        chars += pg.text.length;
+        if (picked.length >= 3) break;
+      }
+      picked.sort((a, b) => a.id - b.id);
+      return picked;
+    }
+
+    // Pillar 2: Two-Tier Query-Ranked Dynamic Fact Ledger
+    formatFactLedger(maxChars = 2400, queryText = "") {
+      if (this.facts.length === 0 || maxChars <= 0) return "";
+      const qTerms = new Set(extractLexicalTerms(queryText));
+      const qVec = encodeLocalFloat(queryText, Array.from(qTerms));
+
+      const core = [];
+      const active = [];
+      for (let i = 0; i < this.facts.length; i++) {
+        const f = this.facts[i];
+        let dot = 0;
+        for (let d = 0; d < LOCAL_VEC_DIM; d++) dot += qVec[d] * f.qVec[d];
+        const sem = dot * f.scale;
+        let lexOverlap = 0;
+        for (let t = 0; t < f.terms.length; t++) {
+          if (qTerms.has(f.terms[t])) lexOverlap++;
+        }
+        const lex = qTerms.size > 0 ? lexOverlap / Math.max(1, qTerms.size) : 0;
+        const recency = (f.sourceTurn + 1) / Math.max(1, this.indexedTurnCount);
+        const rankScore = 0.45 * sem + 0.45 * lex + 0.10 * recency + (f.category === "STATE" ? 0.12 : 0);
+        const item = { fact: f, rankScore };
+        if (f.manual || f.pinned || f.category === "EXACT") core.push(item);
+        else active.push(item);
+      }
+
+      core.sort((a, b) => (b.fact.manual ? 1 : 0) - (a.fact.manual ? 1 : 0) || b.rankScore - a.rankScore);
+      active.sort((a, b) => b.rankScore - a.rankScore);
+
+      const lines = [];
+      let used = 0;
+      const coreBudget = Math.floor(maxChars * 0.65);
+
+      const pushList = (list, cap) => {
+        for (const { fact } of list) {
+          const tag = fact.manual ? "PINNED" : fact.category;
+          const line = `- [${tag} | T${fact.sourceTurn + 1}] ${fact.key}: ${fact.value}`;
+          if (used + line.length + 1 > cap) continue;
+          lines.push(line);
+          used += line.length + 1;
+        }
+      };
+
+      pushList(core, coreBudget);
+      pushList(active, maxChars);
+      return lines.join("\n");
+    }
+
+    getStats() {
+      const vecBytes = this.pages.reduce(
+        (acc, p) => acc + p.qVec.byteLength + (p.denseQ ? p.denseQ.byteLength : 0),
+        0
+      );
+      // Equivalent 32-layer D=2048 FP16 KV cache: 262,144 B/tok (256 KB/tok)
+      const equivFp16KvBytes = this.totalTokens * 262144;
+      const kvCompressionRatio = vecBytes > 0 ? equivFp16KvBytes / vecBytes : 0;
+      return {
+        numPages: this.pages.length,
+        numFacts: this.facts.length,
+        numPinned: this.facts.filter((f) => f.manual || f.pinned).length,
+        numProtectedEntities: this.protectedEntities.size,
+        totalTokens: this.totalTokens,
+        vectorBytes: vecBytes,
+        equivFp16KvBytes,
+        kvCompressionRatio,
+        hasGeminiDense: this.denseDim > 0,
+      };
+    }
+  }
+
+  /* ========================================================================
+     Ember v4 Manager (Session Cache + Local CUDA Server Bridge + Context Builder)
+     ======================================================================== */
+  class EmberMemoryManager {
+    constructor() {
+      this.indices = new Map(); // sessionId -> EmberSessionIndex
+    }
+
+    getIndex(session) {
+      if (!session) return null;
+      let idx = this.indices.get(session.id);
+      if (!idx) {
+        idx = new EmberSessionIndex(session.id);
+        this.indices.set(session.id, idx);
+      }
+      idx.syncFromSession(session);
+      return idx;
+    }
+
+    deleteSession(sessionId) {
+      const idx = this.indices.get(sessionId);
+      if (idx) idx.reset();
+      this.indices.delete(sessionId);
+    }
+
+    initWebGPU() {
+      return emberWebGPU.init();
+    }
+
+    getWebGPUStatus() {
+      return emberWebGPU.getStatus();
+    }
+
+    addManualFact(session, category, key, value) {
+      if (!session) return null;
+      if (!Array.isArray(session.emberManualFacts)) session.emberManualFacts = [];
+      const idx = this.getIndex(session);
+      const fact = idx._upsertFact(category || "EXACT", key, value, Math.max(0, (session.turns?.length || 1) - 1), true, true);
+      if (fact) {
+        const existing = session.emberManualFacts.findIndex((f) => f.id === fact.id);
+        const rec = {
+          id: fact.id,
+          category: fact.category,
+          key: fact.key,
+          value: fact.value,
+          sourceTurn: fact.sourceTurn,
+        };
+        if (existing >= 0) session.emberManualFacts[existing] = rec;
+        else session.emberManualFacts.push(rec);
+      }
+      return fact;
+    }
+
+    removeFact(session, factId) {
+      if (!session) return false;
+      const idx = this.getIndex(session);
+      const pos = idx.facts.findIndex((f) => f.id === factId);
+      if (pos >= 0) {
+        idx.facts.splice(pos, 1);
+        idx.factKeyMap.clear();
+        for (let i = 0; i < idx.facts.length; i++) {
+          idx.factKeyMap.set(`${idx.facts[i].category}:${idx.facts[i].key.toLowerCase()}`, i);
+        }
+      }
+      if (Array.isArray(session.emberManualFacts)) {
+        session.emberManualFacts = session.emberManualFacts.filter((f) => f.id !== factId);
+      }
+      return pos >= 0;
+    }
+
+    togglePinFact(session, factId) {
+      const idx = this.getIndex(session);
+      const f = idx?.facts.find((x) => x.id === factId);
+      if (!f) return null;
+      f.pinned = !f.pinned;
+      f.manual = f.pinned;
+      if (!Array.isArray(session.emberManualFacts)) session.emberManualFacts = [];
+      if (f.pinned) {
+        if (!session.emberManualFacts.some((x) => x.id === f.id)) {
+          session.emberManualFacts.push({
+            id: f.id,
+            category: f.category,
+            key: f.key,
+            value: f.value,
+            sourceTurn: f.sourceTurn,
+          });
+        }
+      } else {
+        session.emberManualFacts = session.emberManualFacts.filter((x) => x.id !== f.id);
+      }
+      return f;
+    }
+
+    // Optional Local CUDA Ember v4 Bridge query (runs real ember_v4_contrastive_d2560_g8.nemb2 on RTX GPU!)
+    async queryLocalCudaBridge(serverUrl, session, queryText, topK, expandNeighbors, signal) {
+      const base = (serverUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
+      const turns = (session.turns || [])
+        .filter((t) => !t.streaming && (t.content || "").trim())
+        .map((t, i) => ({ index: i, role: t.role, text: t.content }));
+      const res = await fetch(`${base}/api/ember/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: session.id,
+          turns,
+          query: queryText,
+          top_k: topK,
+          expand_neighbors: expandNeighbors,
+        }),
+        signal,
+      });
+      if (!res.ok) throw new Error(`CUDA Ember bridge HTTP ${res.status}`);
+      return res.json();
+    }
+
+    /**
+     * Builds the Ember v4 compressed API payload:
+     *   [Original System Instruction]
+     * + [Tier-2A Canonical Origin Anchors]
+     * + [Tier-2B Query-Ranked Dynamic Fact Ledger]
+     * + [Tier-2C Top-K Hybrid Retrieved +-N Scene Windows]
+     * + [Tier-1 Hot Sliding Window (last hotTurns verbatim turns)]
+     */
+    async buildCompressedContext({ session, settings, queryOverride = null, signal = null }) {
+      const tStart = performance.now();
+      const idx = this.getIndex(session);
+      const turns = (session.turns || []).filter((t) => !t.streaming && (t.content || "").trim().length > 0);
+      const fullTokens = session.totalTokens || idx.totalTokens;
+
+      const lastUserTurn = [...turns].reverse().find((t) => t.role === "user");
+      const queryText = queryOverride !== null ? queryOverride : (lastUserTurn ? lastUserTurn.content : "");
+
+      const budgetTokens = Math.max(1500, Number(settings.emberBudgetTokens || 6000));
+      const hotTurnsCount = Math.max(1, Number(settings.emberHotTurns || 4));
+      const topK = Math.max(1, Number(settings.emberTopK || 4));
+      const expandN = Math.max(0, Number(settings.emberExpandNeighbors ?? 2));
+      const mode = settings.emberMode || "hybrid";
+
+      // Hot window = last `hotTurnsCount` turns (capped to ~60% of active budget so huge single turns don't blow budget)
+      const hotStartIdx = Math.max(0, turns.length - hotTurnsCount);
+      const hotTurns = [];
+      let hotTokens = 0;
+      const hotTokenCap = Math.floor(budgetTokens * 0.62);
+
+      for (let i = turns.length - 1; i >= hotStartIdx; i--) {
+        const t = turns[i];
+        const tToks = t.tokens || estimateTokens(t.content);
+        if (hotTurns.length > 0 && hotTokens + tToks > hotTokenCap) break;
+        let text = t.content;
+        // If even the single latest user turn exceeds budget, keep head + tail cleanly
+        if (hotTurns.length === 0 && tToks > hotTokenCap * 1.15) {
+          const maxChars = Math.floor(hotTokenCap * 3.6);
+          const head = Math.floor(maxChars * 0.65);
+          const tail = maxChars - head;
+          text = `${t.content.slice(0, head)}\n\n[... Ember v4 archived middle of mega-turn into concept index ...]\n\n${t.content.slice(-tail)}`;
+        }
+        hotTurns.unshift({
+          role: t.role === "user" ? "user" : "model",
+          parts: [{ text }],
+          _origIndex: i,
+        });
+        hotTokens += estimateTokens(text);
+      }
+
+      const firstHotTurnIdx = hotTurns.length > 0 ? hotTurns[0]._origIndex : turns.length;
+      const hasEvictedHistory = firstHotTurnIdx > 0;
+
+      // Optional dense embedding or local CUDA Ember v4 query
+      let backendUsed = "Hybrid Local INT8";
+      let cudaHits = null;
+      let cudaLedger = "";
+      let denseQueryVec = null;
+
+      if (hasEvictedHistory && mode === "local-cuda") {
+        try {
+          const bridgeRes = await this.queryLocalCudaBridge(
+            settings.emberCudaUrl,
+            session,
+            queryText,
+            topK,
+            expandN,
+            signal
+          );
+          if (bridgeRes && Array.isArray(bridgeRes.hits)) {
+            cudaHits = bridgeRes.hits;
+            cudaLedger = bridgeRes.ledger || "";
+            backendUsed = bridgeRes.device || "Local CUDA Ember v4";
+          }
+        } catch {
+          backendUsed = "Hybrid Local INT8 (CUDA server offline)";
+        }
+      } else if (hasEvictedHistory && mode === "gemini" && (settings.apiKey || "").trim()) {
+        try {
+          await idx.ensureGeminiDenseEmbeddings(settings.apiKey.trim(), 32, signal);
+          denseQueryVec = await idx.embedGeminiQuery(queryText, settings.apiKey.trim(), signal);
+          if (denseQueryVec) backendUsed = "Gemini Dense INT8 + Hybrid";
+        } catch {
+          backendUsed = "Hybrid Local INT8 (Embed fallback)";
+        }
+      }
+
+      // Compute remaining budget for Memory Injection (Origin Anchors + Ledger + Retrieved Scenes)
+      const memBudgetTokens = Math.max(600, budgetTokens - hotTokens);
+      const memBudgetChars = Math.floor(memBudgetTokens * 3.7);
+
+      let retrievedHits = [];
+      let queryMs = 0;
+      let ledgerText = "";
+      let originAnchors = [];
+
+      if (hasEvictedHistory) {
+        if (cudaHits) {
+          retrievedHits = cudaHits;
+          ledgerText = cudaLedger || idx.formatFactLedger(Math.floor(memBudgetChars * 0.35), queryText);
+        } else {
+          const qr = await idx.queryAsync(queryText, {
+            topK,
+            excludeMinTurn: firstHotTurnIdx,
+            expandNeighbors: expandN,
+            denseQueryVec,
+            useWebGPU: settings.emberWebGPU !== false,
+          });
+          retrievedHits = qr.hits;
+          queryMs = qr.queryMs;
+          if (qr.computeDevice && !backendUsed.includes("CUDA")) {
+            backendUsed = `${backendUsed} · ${qr.computeDevice}`;
+          }
+          ledgerText = idx.formatFactLedger(Math.floor(memBudgetChars * 0.34), queryText);
+        }
+        originAnchors = idx.getCanonicalAnchors(Math.floor(memBudgetChars * 0.22), firstHotTurnIdx);
+      } else {
+        // Short chat: still surface any user-pinned or EXACT facts without evicting turns!
+        ledgerText = idx.formatFactLedger(Math.min(1200, Math.floor(memBudgetChars * 0.3)), queryText);
+      }
+
+      // Assemble structured Ember v4 memory block inside systemInstruction
+      const memSections = [];
+      if (ledgerText) {
+        memSections.push(`[EMBER v4 CANONICAL WORLD-STATE LEDGER — Treat as authoritative canon]\n${ledgerText}`);
+      }
+      if (originAnchors.length > 0) {
+        const anchorBody = originAnchors
+          .map((a) => `[Origin T${a.turnIndex + 1}] ${a.text}`)
+          .join("\n---\n");
+        memSections.push(`[EMBER v4 ORIGIN ANCHORS]\n${anchorBody}`);
+      }
+      if (retrievedHits.length > 0) {
+        let remChars = Math.max(800, memBudgetChars - memSections.join("\n\n").length);
+        const hitBlocks = [];
+        for (let i = 0; i < retrievedHits.length; i++) {
+          const h = retrievedHits[i];
+          const snippet = h.text.length > remChars ? h.text.slice(0, Math.max(200, remChars)) + "…" : h.text;
+          const block = `[Memory Hit #${i + 1} | Turn ${h.turnIndex + 1} (${h.role}) | score=${Number(h.score || 0).toFixed(2)}]\n${snippet}`;
+          if (remChars < 180 && hitBlocks.length > 0) break;
+          hitBlocks.push(block);
+          remChars -= block.length;
+        }
+        if (hitBlocks.length > 0) {
+          memSections.push(`[EMBER v4 RETRIEVED SCENES — Relevant earlier context]\n${hitBlocks.join("\n\n")}`);
+        }
+      }
+
+      const baseSys = (session.systemInstruction || "").trim();
+      const emberBlock = memSections.length > 0
+        ? `${memSections.join("\n\n")}\n\n[End of Ember v4 Memory — Continue seamlessly from the active recent turns below.]`
+        : "";
+      const combinedSystemInstruction = baseSys && emberBlock
+        ? `${baseSys}\n\n${emberBlock}`
+        : (emberBlock || baseSys);
+
+      const contents = hotTurns.map(({ role, parts }) => ({ role, parts }));
+      const memoryBlockTokens = estimateTokens(emberBlock);
+      const sentTokens = estimateTokens(combinedSystemInstruction) + hotTokens;
+      const savedTokens = Math.max(0, fullTokens - sentTokens);
+      const savingsRatio = sentTokens > 0 && fullTokens > sentTokens ? fullTokens / sentTokens : 1.0;
+
+      const stats = idx.getStats();
+      const meta = {
+        enabled: true,
+        compressed: hasEvictedHistory && savedTokens > 0,
+        backendUsed,
+        fullTokens,
+        sentTokens,
+        savedTokens,
+        savingsRatio,
+        hotTokens,
+        hotTurnCount: hotTurns.length,
+        evictedTurnCount: firstHotTurnIdx,
+        memoryBlockTokens,
+        ledgerTokens: estimateTokens(ledgerText),
+        retrievedCount: retrievedHits.length,
+        originAnchorCount: originAnchors.length,
+        queryMs: queryMs || (performance.now() - tStart),
+        totalMs: performance.now() - tStart,
+        ledgerText,
+        retrievedHits,
+        originAnchors,
+        stats,
+      };
+      idx.lastQueryMeta = meta;
+
+      return {
+        contents,
+        systemInstruction: combinedSystemInstruction,
+        meta,
+      };
+    }
+  }
+
+  AIStudio.EmberMemory = new EmberMemoryManager();
+})(window);

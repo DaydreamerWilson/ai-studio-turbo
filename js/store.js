@@ -34,6 +34,14 @@
     driveClientId: "",
     driveAutoSync: true,
     driveReadonly: false,
+    emberEnabled: true,
+    emberBudgetTokens: 6000,
+    emberHotTurns: 4,
+    emberTopK: 4,
+    emberExpandNeighbors: 2,
+    emberMode: "hybrid",
+    emberWebGPU: true,
+    emberCudaUrl: "http://127.0.0.1:8787",
   };
 
   function uid(prefix = "id") {
@@ -146,11 +154,13 @@
       const keepKey = this.settings.apiKey;
       const keepTheme = this.settings.theme;
       const keepClientId = this.settings.driveClientId;
+      const keepCudaUrl = this.settings.emberCudaUrl;
       this.settings = {
         ...DEFAULT_SETTINGS,
         apiKey: keepKey,
         theme: keepTheme,
         driveClientId: keepClientId,
+        emberCudaUrl: keepCudaUrl || DEFAULT_SETTINGS.emberCudaUrl,
       };
       this.savePrefs();
     }
@@ -175,6 +185,7 @@
         systemTokens: 0,
         turns: [],
         totalTokens: 0,
+        emberManualFacts: [],
         driveFileId: null,
         driveSyncedAt: null,
         updatedAt: Date.now(),
@@ -210,6 +221,7 @@
         systemTokens: parsed.systemTokens || 0,
         turns: parsed.turns || [],
         totalTokens: parsed.totalTokens || 0,
+        emberManualFacts: Array.isArray(parsed.emberManualFacts) ? parsed.emberManualFacts : [],
         driveFileId: driveMeta.driveFileId || null,
         driveSyncedAt: driveMeta.driveSyncedAt || null,
         updatedAt: Date.now(),
@@ -235,6 +247,7 @@
       const idx = this.sessions.findIndex((s) => s.id === id);
       if (idx === -1) return;
       this.sessions.splice(idx, 1);
+      if (AIStudio.EmberMemory) AIStudio.EmberMemory.deleteSession(id);
       await this.idb.deleteSession(id);
       if (this.sessions.length === 0) {
         this.createSession("Untitled prompt");
@@ -363,6 +376,7 @@
       session.turns = [];
       session.totalTokens = session.systemTokens || 0;
       session.updatedAt = Date.now();
+      if (AIStudio.EmberMemory) AIStudio.EmberMemory.deleteSession(session.id);
       this.scheduleSave(session);
     }
 

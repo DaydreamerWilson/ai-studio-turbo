@@ -8,7 +8,7 @@
   "use strict";
 
   const AIStudio = (global.AIStudio = global.AIStudio || {});
-  const { Markdown, VirtualList, StudioStore, Engine, GoogleDriveClient, DriveFormat } = AIStudio;
+  const { Markdown, VirtualList, StudioStore, Engine, GoogleDriveClient, DriveFormat, EmberMemory } = AIStudio;
 
   const $ = (id) => document.getElementById(id);
 
@@ -89,6 +89,32 @@
     const overscanVal = $("overscan-val");
     const apiKeyInput = $("api-key-input");
     const engineModePill = $("engine-mode-pill");
+
+    // Ember v4 Memory controls
+    const emberBtn = $("ember-btn");
+    const emberBtnLabel = $("ember-btn-label");
+    const emberEnabledToggle = $("ember-enabled-toggle");
+    const emberStatusChip = $("ember-status-chip");
+    const emberSettingsBody = $("ember-settings-body");
+    const emberBudgetSlider = $("ember-budget-slider");
+    const emberBudgetVal = $("ember-budget-val");
+    const emberHotSlider = $("ember-hot-slider");
+    const emberHotVal = $("ember-hot-val");
+    const emberTopkSlider = $("ember-topk-slider");
+    const emberTopkVal = $("ember-topk-val");
+    const emberExpandSelect = $("ember-expand-select");
+    const emberModeSelect = $("ember-mode-select");
+    const emberWebgpuToggle = $("ember-webgpu-toggle");
+    const emberWebgpuChip = $("ember-webgpu-chip");
+    const emberCudaUrlWrap = $("ember-cuda-url-wrap");
+    const emberCudaUrlInput = $("ember-cuda-url-input");
+    const emberMiniStats = $("ember-mini-stats");
+    const emberModal = $("ember-modal");
+    const emberModalBadge = $("ember-modal-badge");
+    const emberLedgerTabCount = $("ember-ledger-tab-count");
+    let activeEmberTab = "overview";
+    let activeFactCat = "ALL";
+    let emberRefreshTimer = null;
 
     // HUD elements
     const perfHud = $("perf-hud");
@@ -317,6 +343,7 @@
       vList.setItems(virtualBlocks, opts);
       updateTokenDisplays();
       renderSessionList();
+      scheduleEmberStatsRefresh();
     }
 
     function syncSettingsUI() {
@@ -366,7 +393,31 @@
       const hasKey = Boolean((s.apiKey || "").trim());
       engineModePill.textContent = hasKey ? "Live Gemini API" : "Local Simulator";
       engineModePill.classList.toggle("live", hasKey);
+
+      // Sync Ember v4 Memory settings
+      const emberOn = Boolean(s.emberEnabled);
+      emberEnabledToggle.checked = emberOn;
+      emberStatusChip.textContent = emberOn ? "Active" : "Off";
+      emberStatusChip.classList.toggle("active", emberOn);
+      emberModalBadge.textContent = emberOn ? "Active" : "Off";
+      emberModalBadge.classList.toggle("active", emberOn);
+      emberSettingsBody.classList.toggle("disabled", !emberOn);
+      emberBtn.classList.toggle("active", emberOn);
+      emberBudgetSlider.value = String(s.emberBudgetTokens || 6000);
+      emberBudgetVal.textContent = `${Number(s.emberBudgetTokens || 6000).toLocaleString()} tok`;
+      emberHotSlider.value = String(s.emberHotTurns || 4);
+      emberHotVal.textContent = String(s.emberHotTurns || 4);
+      emberTopkSlider.value = String(s.emberTopK || 4);
+      emberTopkVal.textContent = String(s.emberTopK || 4);
+      emberExpandSelect.value = String(s.emberExpandNeighbors ?? 2);
+      emberModeSelect.value = s.emberMode || "hybrid";
+      emberWebgpuToggle.checked = s.emberWebGPU !== false;
+      emberCudaUrlInput.value = s.emberCudaUrl || "http://127.0.0.1:8787";
+      emberCudaUrlWrap.hidden = emberModeSelect.value !== "local-cuda";
+      updateEmberWebGPUChip();
+
       updateTokenDisplays();
+      scheduleEmberStatsRefresh();
     }
 
     /* ----------------------------------------------------------------------
@@ -492,6 +543,9 @@
           session: store.getActiveSession(),
           settings: store.settings,
           signal: activeAbort.signal,
+          onEmberMeta: (meta) => {
+            renderEmberStatsFromMeta(meta);
+          },
           onUpdate: (payload) => {
             latestPayload = payload;
             if (!pendingFrame) {
@@ -757,6 +811,7 @@ for await (const chunk of response) {
         }
         $("code-modal").hidden = true;
         $("drive-modal").hidden = true;
+        $("ember-modal").hidden = true;
         closeMobileDrawers();
       }
     });
@@ -1115,6 +1170,460 @@ for await (const chunk of response) {
       syncSettingsUI();
       syncWorkspace();
       showToast("Settings reset to defaults");
+    });
+
+    /* ----------------------------------------------------------------------
+       Ember v4 Memory Inspector, Fact Ledger & Live Search
+       ---------------------------------------------------------------------- */
+    function formatCompactRatio(r) {
+      if (!r || r <= 1.05) return "1.0×";
+      if (r >= 100) return `${Math.round(r)}×`;
+      return `${r.toFixed(1)}×`;
+    }
+
+    function scheduleEmberStatsRefresh() {
+      if (!EmberMemory) return;
+      clearTimeout(emberRefreshTimer);
+      emberRefreshTimer = setTimeout(() => {
+        refreshEmberSummaryUI();
+        if (!emberModal.hidden) {
+          renderEmberModalActiveTab();
+        }
+      }, 80);
+    }
+
+    function renderEmberStatsFromMeta(meta) {
+      if (!meta) return;
+      const enabled = Boolean(store.settings.emberEnabled);
+      const ratioStr = formatCompactRatio(meta.savingsRatio);
+      emberBtn.classList.toggle("active", enabled);
+      emberBtn.classList.toggle("compressing", enabled && meta.compressed);
+      if (!enabled) {
+        emberBtnLabel.textContent = "Ember (Off)";
+      } else if (meta.compressed) {
+        emberBtnLabel.textContent = `Ember · ${ratioStr}`;
+      } else {
+        emberBtnLabel.textContent = "Ember";
+      }
+
+      const pages = meta.stats?.numPages || 0;
+      const facts = meta.stats?.numFacts || 0;
+      const vecKb = ((meta.stats?.vectorBytes || 0) / 1024).toFixed(1);
+      emberMiniStats.textContent = meta.compressed
+        ? `${pages.toLocaleString()} pages · ${facts} facts · ${formatCompactNumber(meta.fullTokens)} → ${formatCompactNumber(meta.sentTokens)} tok (${ratioStr})`
+        : `${pages.toLocaleString()} pages · ${facts} facts · ${vecKb} KB INT8`;
+      emberLedgerTabCount.textContent = String(facts);
+
+      // Update Overview cards if present
+      $("ember-stat-compression").textContent = ratioStr;
+      $("ember-stat-compression-sub").textContent = `${formatCompactNumber(meta.fullTokens)} → ${formatCompactNumber(meta.sentTokens)} tok sent`;
+      $("ember-stat-kv").textContent = `${vecKb} KB`;
+      const kvRatio = Math.round(meta.stats?.kvCompressionRatio || 0);
+      $("ember-stat-kv-sub").textContent =
+        kvRatio > 1 ? `${kvRatio.toLocaleString()}× smaller than FP16 KV` : "INT8 concept vectors";
+      $("ember-stat-pages").textContent = `${pages.toLocaleString()} pages`;
+      $("ember-stat-facts").textContent = `${facts} facts · ${meta.stats?.numProtectedEntities || 0} protected entities`;
+      $("ember-stat-latency").textContent = `${Number(meta.queryMs || 0).toFixed(2)} ms`;
+      $("ember-stat-backend").textContent = meta.backendUsed || "Hybrid Local INT8";
+
+      const budget = Math.max(1500, Number(store.settings.emberBudgetTokens || 6000));
+      const hotTok = meta.hotTokens || 0;
+      const ledgerTok = meta.ledgerTokens || 0;
+      const retTok = Math.max(0, (meta.memoryBlockTokens || 0) - ledgerTok);
+      const hotPct = Math.min(100, (hotTok / budget) * 100);
+      const ledgerPct = Math.min(100 - hotPct, (ledgerTok / budget) * 100);
+      const retPct = Math.min(100 - hotPct - ledgerPct, (retTok / budget) * 100);
+
+      $("ember-budget-summary").textContent = `${meta.sentTokens.toLocaleString()} / ${budget.toLocaleString()} tok`;
+      $("ember-seg-hot").style.width = `${hotPct.toFixed(1)}%`;
+      $("ember-seg-ledger").style.width = `${ledgerPct.toFixed(1)}%`;
+      $("ember-seg-retrieved").style.width = `${retPct.toFixed(1)}%`;
+      $("ember-leg-hot").textContent = formatCompactNumber(hotTok);
+      $("ember-leg-ledger").textContent = formatCompactNumber(ledgerTok);
+      $("ember-leg-ret").textContent = formatCompactNumber(retTok);
+      $("ember-leg-saved").textContent = `Saved: ${formatCompactNumber(meta.savedTokens)} tok`;
+    }
+
+    function refreshEmberSummaryUI() {
+      if (!EmberMemory) return;
+      const session = store.getActiveSession();
+      if (!session) return;
+      const enabled = Boolean(store.settings.emberEnabled);
+      const idx = EmberMemory.getIndex(session);
+      const stats = idx.getStats();
+      const budget = Math.max(1500, Number(store.settings.emberBudgetTokens || 6000));
+      const fullTok = session.totalTokens || stats.totalTokens || 0;
+      const estSent = Math.min(fullTok, budget);
+      const estRatio = estSent > 0 && fullTok > estSent ? fullTok / estSent : 1.0;
+
+      emberBtn.classList.toggle("active", enabled);
+      emberBtn.classList.toggle("compressing", enabled && estRatio > 1.15);
+      if (!enabled) {
+        emberBtnLabel.textContent = "Ember (Off)";
+      } else if (estRatio > 1.15) {
+        emberBtnLabel.textContent = `Ember · ${formatCompactRatio(estRatio)}`;
+      } else {
+        emberBtnLabel.textContent = "Ember";
+      }
+
+      const vecKb = (stats.vectorBytes / 1024).toFixed(1);
+      emberMiniStats.textContent =
+        estRatio > 1.15
+          ? `${stats.numPages.toLocaleString()} pages · ${stats.numFacts} facts · ~${formatCompactRatio(estRatio)} savings (${vecKb} KB INT8)`
+          : `${stats.numPages.toLocaleString()} pages · ${stats.numFacts} facts · ${vecKb} KB INT8`;
+      emberLedgerTabCount.textContent = String(stats.numFacts);
+    }
+
+    async function refreshEmberOverviewPreview() {
+      if (!EmberMemory) return;
+      const session = store.getActiveSession();
+      const previewEl = $("ember-payload-preview");
+      if (!session || session.turns.length === 0) {
+        refreshEmberSummaryUI();
+        $("ember-stat-compression").textContent = "1.0×";
+        $("ember-stat-compression-sub").textContent = "0 → 0 tok sent";
+        $("ember-stat-kv").textContent = "0.0 KB";
+        $("ember-stat-kv-sub").textContent = "INT8 concept vectors";
+        $("ember-stat-pages").textContent = "0 pages";
+        $("ember-stat-facts").textContent = "0 facts · 0 protected entities";
+        $("ember-stat-latency").textContent = "0.00 ms";
+        $("ember-budget-summary").textContent = `0 / ${Number(store.settings.emberBudgetTokens || 6000).toLocaleString()} tok`;
+        $("ember-seg-hot").style.width = "0%";
+        $("ember-seg-ledger").style.width = "0%";
+        $("ember-seg-retrieved").style.width = "0%";
+        previewEl.textContent =
+          "Add turns to this session or run a Stress Lab test (+1M Tokens) to preview Ember v4's compressed context payload.";
+        return;
+      }
+
+      // Preview locally using hybrid mode (never spends Gemini API quota just for previewing!)
+      const previewSettings = {
+        ...store.settings,
+        emberMode: store.settings.emberMode === "gemini" ? "hybrid" : store.settings.emberMode,
+      };
+      const pack = await EmberMemory.buildCompressedContext({
+        session,
+        settings: previewSettings,
+      });
+      renderEmberStatsFromMeta(pack.meta);
+
+      const sysPreviewStr = pack.systemInstruction
+        ? pack.systemInstruction.slice(0, 2600) +
+          (pack.systemInstruction.length > 2600 ? `\n... [${pack.systemInstruction.length - 2600} more chars]` : "")
+        : "(empty)";
+      const turnsPreview = pack.contents
+        .map((c, i) => {
+          const txt = c.parts?.[0]?.text || "";
+          const clip = txt.slice(0, 260) + (txt.length > 260 ? "…" : "");
+          return `  ${i + 1}. [${c.role}] ${clip.replace(/\n/g, " ")}`;
+        })
+        .join("\n");
+
+      previewEl.textContent =
+        `=== EMBER v4 PAYLOAD (${pack.meta.fullTokens.toLocaleString()} -> ${pack.meta.sentTokens.toLocaleString()} tok | ${formatCompactRatio(pack.meta.savingsRatio)}) ===\n\n` +
+        `--- systemInstruction (Canonical Ledger + Origin Anchors + Top-K Retrieved Scenes) ---\n` +
+        `${sysPreviewStr}\n\n` +
+        `--- contents (Tier-1 Hot Sliding Window: ${pack.contents.length} turns, ${pack.meta.hotTokens.toLocaleString()} tok) ---\n` +
+        `${turnsPreview}`;
+    }
+
+    function renderEmberLedgerTab() {
+      if (!EmberMemory) return;
+      const session = store.getActiveSession();
+      const listEl = $("ember-ledger-list");
+      const filterQ = ($("ember-ledger-filter").value || "").trim().toLowerCase();
+      const idx = EmberMemory.getIndex(session);
+      const allFacts = idx?.facts || [];
+      emberLedgerTabCount.textContent = String(allFacts.length);
+
+      const filtered = allFacts.filter((f) => {
+        if (activeFactCat === "PINNED" && !(f.pinned || f.manual)) return false;
+        if (activeFactCat !== "ALL" && activeFactCat !== "PINNED" && f.category !== activeFactCat) return false;
+        if (filterQ && !`${f.key} ${f.value} ${f.category}`.toLowerCase().includes(filterQ)) return false;
+        return true;
+      });
+
+      if (filtered.length === 0) {
+        listEl.innerHTML =
+          '<div class="drive-empty-msg">No matching facts in the ledger. Exact codes, named entities, and [STATE:] updates are extracted automatically, or pin one above.</div>';
+        return;
+      }
+
+      listEl.innerHTML = filtered
+        .slice()
+        .reverse()
+        .map((f) => {
+          const isPinned = Boolean(f.pinned || f.manual);
+          const catClass = `cat-${String(f.category || "ENTITY").toLowerCase()}`;
+          return `
+            <div class="ember-fact-row ${isPinned ? "pinned" : ""}" data-fact-id="${Markdown.escapeHtml(f.id)}">
+              <div class="ember-fact-main">
+                <div class="ember-fact-head">
+                  <span class="ember-cat-badge ${catClass}">${Markdown.escapeHtml(f.category)}</span>
+                  ${isPinned ? '<span class="ember-cat-badge cat-pinned">PINNED</span>' : ""}
+                  <strong class="ember-fact-key">${Markdown.escapeHtml(f.key)}</strong>
+                  <span class="ember-fact-turn">Turn ${f.sourceTurn + 1}</span>
+                </div>
+                <div class="ember-fact-val">${Markdown.escapeHtml(f.value)}</div>
+              </div>
+              <div class="ember-fact-actions">
+                <button type="button" class="turn-action-btn" data-fact-pin="${Markdown.escapeHtml(f.id)}">${isPinned ? "Unpin" : "Pin"}</button>
+                <button type="button" class="turn-action-btn danger" data-fact-del="${Markdown.escapeHtml(f.id)}">Delete</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    async function runEmberLiveSearch(queryText) {
+      if (!EmberMemory) return;
+      const session = store.getActiveSession();
+      const metaEl = $("ember-search-meta");
+      const resultsEl = $("ember-search-results");
+      const q = (queryText || "").trim();
+      if (!q) {
+        metaEl.textContent = "Enter a query to run Ember v4 hybrid INT8 semantic + BM25 retrieval across all turns.";
+        resultsEl.innerHTML = "";
+        return;
+      }
+
+      const idx = EmberMemory.getIndex(session);
+      const { hits, queryMs, computeDevice } = await idx.queryAsync(q, {
+        topK: Math.max(5, Number(store.settings.emberTopK || 4)),
+        expandNeighbors: Number(store.settings.emberExpandNeighbors ?? 2),
+        useWebGPU: store.settings.emberWebGPU !== false,
+      });
+      updateEmberWebGPUChip();
+
+      metaEl.textContent = `Found ${hits.length} scene windows across ${idx.pages.length.toLocaleString()} INT8 pages in ${queryMs.toFixed(2)} ms (${computeDevice}).`;
+      if (hits.length === 0) {
+        resultsEl.innerHTML = '<div class="drive-empty-msg">No indexed pages yet. Add turns or run Stress Lab first.</div>';
+        return;
+      }
+
+      resultsEl.innerHTML = hits
+        .map((h, i) => {
+          const snippet = Markdown.escapeHtml(String(h.text || "").slice(0, 520));
+          return `
+            <article class="ember-hit-card">
+              <div class="ember-hit-head">
+                <div class="ember-hit-title">
+                  <strong>#${i + 1} · Turn ${h.turnIndex + 1} (${Markdown.escapeHtml(h.role)})</strong>
+                  <span class="ember-score-pill">score ${Number(h.score || 0).toFixed(2)}</span>
+                  <span class="ember-score-sub">sem ${Number(h.semCos || 0).toFixed(2)} · lex ${Number(h.lexNorm || 0).toFixed(2)} · dens ${Number(h.density || 0).toFixed(2)}</span>
+                </div>
+                <button type="button" class="turn-action-btn" data-jump-turn="${h.turnIndex}">Jump to turn</button>
+              </div>
+              <pre class="ember-hit-snippet">${snippet}${h.text.length > 520 ? "…" : ""}</pre>
+            </article>
+          `;
+        })
+        .join("");
+    }
+
+    function renderEmberModalActiveTab() {
+      document.querySelectorAll("[data-ember-tab]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.emberTab === activeEmberTab);
+      });
+      $("ember-pane-overview").hidden = activeEmberTab !== "overview";
+      $("ember-pane-ledger").hidden = activeEmberTab !== "ledger";
+      $("ember-pane-search").hidden = activeEmberTab !== "search";
+
+      if (activeEmberTab === "overview") {
+        refreshEmberOverviewPreview();
+      } else if (activeEmberTab === "ledger") {
+        renderEmberLedgerTab();
+      } else if (activeEmberTab === "search") {
+        const q = $("ember-search-input").value.trim();
+        if (q) runEmberLiveSearch(q);
+      }
+    }
+
+    function openEmberModal(tab = "overview") {
+      activeEmberTab = tab;
+      emberModal.hidden = false;
+      renderEmberModalActiveTab();
+      if (tab === "search") $("ember-search-input").focus();
+    }
+
+    emberBtn.addEventListener("click", () => openEmberModal("overview"));
+    $("open-ember-modal-btn").addEventListener("click", () => {
+      closeMobileDrawers();
+      openEmberModal("overview");
+    });
+    $("close-ember-modal").addEventListener("click", () => (emberModal.hidden = true));
+    emberModal.addEventListener("click", (e) => {
+      if (e.target === emberModal) emberModal.hidden = true;
+    });
+
+    document.querySelectorAll("[data-ember-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeEmberTab = btn.dataset.emberTab;
+        renderEmberModalActiveTab();
+      });
+    });
+
+    // Ember Run Settings listeners
+    emberEnabledToggle.addEventListener("change", () => {
+      store.settings.emberEnabled = emberEnabledToggle.checked;
+      store.savePrefs();
+      syncSettingsUI();
+      showToast(store.settings.emberEnabled ? "Ember v4 Memory enabled" : "Ember v4 Memory disabled (sending full context)");
+    });
+
+    emberBudgetSlider.addEventListener("input", () => {
+      store.settings.emberBudgetTokens = Number(emberBudgetSlider.value);
+      emberBudgetVal.textContent = `${store.settings.emberBudgetTokens.toLocaleString()} tok`;
+      store.savePrefs();
+      scheduleEmberStatsRefresh();
+    });
+
+    emberHotSlider.addEventListener("input", () => {
+      store.settings.emberHotTurns = Number(emberHotSlider.value);
+      emberHotVal.textContent = String(store.settings.emberHotTurns);
+      store.savePrefs();
+      scheduleEmberStatsRefresh();
+    });
+
+    emberTopkSlider.addEventListener("input", () => {
+      store.settings.emberTopK = Number(emberTopkSlider.value);
+      emberTopkVal.textContent = String(store.settings.emberTopK);
+      store.savePrefs();
+    });
+
+    emberExpandSelect.addEventListener("change", () => {
+      store.settings.emberExpandNeighbors = Number(emberExpandSelect.value);
+      store.savePrefs();
+    });
+
+    function updateEmberWebGPUChip() {
+      if (!EmberMemory || !emberWebgpuChip) return;
+      const st = EmberMemory.getWebGPUStatus();
+      const enabled = store.settings.emberWebGPU !== false;
+      if (!st.supported) {
+        emberWebgpuChip.textContent = "CPU only";
+        emberWebgpuChip.classList.remove("active");
+        emberWebgpuToggle.disabled = true;
+      } else if (!enabled) {
+        emberWebgpuChip.textContent = "CPU";
+        emberWebgpuChip.classList.remove("active");
+        emberWebgpuToggle.disabled = false;
+      } else if (st.ready) {
+        emberWebgpuChip.textContent = "WebGPU";
+        emberWebgpuChip.title = st.adapterName || "WebGPU Compute Ready";
+        emberWebgpuChip.classList.add("active");
+        emberWebgpuToggle.disabled = false;
+      } else {
+        emberWebgpuChip.textContent = "Ready";
+        emberWebgpuChip.classList.add("active");
+        emberWebgpuToggle.disabled = false;
+      }
+    }
+
+    emberModeSelect.addEventListener("change", () => {
+      store.settings.emberMode = emberModeSelect.value;
+      emberCudaUrlWrap.hidden = emberModeSelect.value !== "local-cuda";
+      store.savePrefs();
+    });
+
+    emberWebgpuToggle.addEventListener("change", async () => {
+      store.settings.emberWebGPU = emberWebgpuToggle.checked;
+      store.savePrefs();
+      if (store.settings.emberWebGPU && EmberMemory) {
+        await EmberMemory.initWebGPU();
+      }
+      updateEmberWebGPUChip();
+      const st = EmberMemory?.getWebGPUStatus();
+      showToast(
+        store.settings.emberWebGPU && st?.ready
+          ? `Ember WebGPU active (${st.adapterName || "GPU"})`
+          : "Ember switched to CPU INT8 scoring"
+      );
+    });
+
+    // Warm-initialize WebGPU adapter in the background without blocking first paint
+    if (EmberMemory && store.settings.emberWebGPU !== false) {
+      EmberMemory.initWebGPU().then(updateEmberWebGPUChip);
+    }
+
+    emberCudaUrlInput.addEventListener("input", () => {
+      store.settings.emberCudaUrl = emberCudaUrlInput.value.trim() || "http://127.0.0.1:8787";
+      store.savePrefs();
+    });
+
+    $("ember-refresh-preview-btn").addEventListener("click", refreshEmberOverviewPreview);
+    $("ember-copy-payload-btn").addEventListener("click", () => {
+      navigator.clipboard?.writeText($("ember-payload-preview").textContent || "");
+      showToast("Compressed payload preview copied");
+    });
+
+    // Ledger tab controls
+    $("ember-ledger-cat-pills").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-fact-cat]");
+      if (!btn) return;
+      activeFactCat = btn.dataset.factCat;
+      $("ember-ledger-cat-pills")
+        .querySelectorAll("[data-fact-cat]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      renderEmberLedgerTab();
+    });
+
+    $("ember-ledger-filter").addEventListener("input", renderEmberLedgerTab);
+
+    $("ember-add-fact-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!EmberMemory) return;
+      const cat = $("ember-new-fact-cat").value;
+      const key = $("ember-new-fact-key").value.trim();
+      const val = $("ember-new-fact-val").value.trim();
+      if (!key || !val) return;
+      const session = store.getActiveSession();
+      EmberMemory.addManualFact(session, cat, key, val);
+      store.scheduleSave(session);
+      $("ember-new-fact-key").value = "";
+      $("ember-new-fact-val").value = "";
+      renderEmberLedgerTab();
+      refreshEmberSummaryUI();
+      showToast(`Pinned [${cat}] ${key} to Ember Fact Ledger`);
+    });
+
+    $("ember-ledger-list").addEventListener("click", (e) => {
+      const pinBtn = e.target.closest("[data-fact-pin]");
+      const delBtn = e.target.closest("[data-fact-del]");
+      const session = store.getActiveSession();
+      if (!session || !EmberMemory) return;
+      if (pinBtn) {
+        EmberMemory.togglePinFact(session, pinBtn.dataset.factPin);
+        store.scheduleSave(session);
+        renderEmberLedgerTab();
+        refreshEmberSummaryUI();
+      } else if (delBtn) {
+        EmberMemory.removeFact(session, delBtn.dataset.factDel);
+        store.scheduleSave(session);
+        renderEmberLedgerTab();
+        refreshEmberSummaryUI();
+        showToast("Removed fact from ledger");
+      }
+    });
+
+    // Live Search tab controls
+    $("ember-search-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      runEmberLiveSearch($("ember-search-input").value);
+    });
+
+    $("ember-search-results").addEventListener("click", (e) => {
+      const jumpBtn = e.target.closest("[data-jump-turn]");
+      if (!jumpBtn) return;
+      const targetTurn = Number(jumpBtn.dataset.jumpTurn);
+      const blockIdx = virtualBlocks.findIndex((b) => b.turnIndex === targetTurn);
+      emberModal.hidden = true;
+      if (blockIdx >= 0) {
+        activeSearchKey = virtualBlocks[blockIdx].key;
+        vList.scrollToIndex(blockIdx, "center");
+        showToast(`Jumped to Turn ${targetTurn + 1}`);
+      }
     });
 
     /* ----------------------------------------------------------------------

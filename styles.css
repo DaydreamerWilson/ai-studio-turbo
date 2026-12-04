@@ -41,6 +41,8 @@
   --accent-green: #81c995;
   --accent-amber: #fdd663;
   --accent-red: #f28b82;
+  --ember-accent: #ff8a4c;
+  --ember-bg: rgba(255, 138, 76, 0.14);
 
   --btn-run-bg: #a8c7fa;
   --btn-run-text: #062e6f;
@@ -84,6 +86,8 @@
   --accent-green: #188038;
   --accent-amber: #b06000;
   --accent-red: #d93025;
+  --ember-accent: #d95d1e;
+  --ember-bg: rgba(217, 93, 30, 0.11);
 
   --btn-run-bg: #1a73e8;
   --btn-run-text: #ffffff;
@@ -2080,6 +2084,439 @@ input[type="range"] {
 }
 
 /* ==========================================================================
+   Ember v4 Memory UI (Toolbar Button, Run Settings Card & Inspector Modal)
+   ========================================================================== */
+.ember-btn.active {
+  border-color: rgba(255, 138, 76, 0.42);
+  color: var(--ember-accent);
+}
+
+.ember-btn.compressing {
+  background: var(--ember-bg);
+  border-color: var(--ember-accent);
+  color: var(--ember-accent);
+  font-weight: 600;
+}
+
+.ember-card {
+  border-color: rgba(255, 138, 76, 0.28);
+}
+
+.ember-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ember-card .setting-group-title {
+  margin-bottom: 0;
+}
+
+.ember-status-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  color: var(--text-muted);
+}
+
+.ember-status-chip.active {
+  background: var(--ember-bg);
+  color: var(--ember-accent);
+}
+
+.ember-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  transition: opacity 0.15s ease;
+}
+
+.ember-settings-body.disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.ember-mini-stats {
+  font-size: 11.5px;
+  font-family: "Roboto Mono", ui-monospace, monospace;
+  color: var(--text-secondary);
+  background: var(--bg-app);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 6px 8px;
+  line-height: 1.4;
+}
+
+.ember-open-btn {
+  width: 100%;
+  justify-content: center;
+  border-color: rgba(255, 138, 76, 0.5) !important;
+  color: var(--ember-accent) !important;
+  background: var(--ember-bg) !important;
+}
+
+.ember-modal-tabs {
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 10px;
+}
+
+.tab-count-pill {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+}
+
+.ember-modal-body {
+  padding: 14px 18px 18px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ember-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ember-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ember-stat-card {
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ember-stat-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.ember-stat-value {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+}
+
+.ember-stat-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.ember-budget-card {
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ember-budget-summary {
+  font-size: 12px;
+  font-family: "Roboto Mono", ui-monospace, monospace;
+  color: var(--text-secondary);
+}
+
+.ember-budget-bar {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  overflow: hidden;
+  display: flex;
+}
+
+.ember-bar-seg {
+  height: 100%;
+  transition: width 0.25s ease;
+}
+
+.ember-bar-seg.hot {
+  background: var(--accent);
+}
+
+.ember-bar-seg.ledger {
+  background: var(--ember-accent);
+}
+
+.ember-bar-seg.retrieved {
+  background: var(--accent-green);
+}
+
+.ember-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.ember-legend .dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.ember-legend .dot.hot { background: var(--accent); }
+.ember-legend .dot.ledger { background: var(--ember-accent); }
+.ember-legend .dot.retrieved { background: var(--accent-green); }
+
+.ember-leg-saved {
+  margin-left: auto;
+  font-weight: 600;
+  color: var(--accent-green);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+}
+
+.ember-payload-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ember-payload-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.ember-payload-pre {
+  margin: 0 !important;
+  max-height: 240px !important;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ember-ledger-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ember-filter-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ember-filter-pills .chip-btn.active {
+  background: var(--ember-bg);
+  border-color: var(--ember-accent);
+  color: var(--ember-accent);
+}
+
+.ember-add-fact-form {
+  display: grid;
+  grid-template-columns: 102px minmax(120px, 1fr) minmax(160px, 1.4fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.ember-ledger-list {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-rail);
+  max-height: 320px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.ember-fact-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ember-fact-row:last-child {
+  border-bottom: none;
+}
+
+.ember-fact-row.pinned {
+  background: rgba(255, 138, 76, 0.05);
+}
+
+.ember-fact-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ember-fact-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ember-cat-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-family: "Roboto Mono", ui-monospace, monospace;
+  letter-spacing: 0.02em;
+}
+
+.ember-cat-badge.cat-exact {
+  background: rgba(242, 139, 130, 0.16);
+  color: var(--accent-red);
+}
+
+.ember-cat-badge.cat-entity {
+  background: var(--accent-bg);
+  color: var(--accent-strong);
+}
+
+.ember-cat-badge.cat-state {
+  background: rgba(129, 201, 149, 0.16);
+  color: var(--accent-green);
+}
+
+.ember-cat-badge.cat-pinned {
+  background: var(--ember-bg);
+  color: var(--ember-accent);
+}
+
+.ember-fact-key {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.ember-fact-turn {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+}
+
+.ember-fact-val {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.ember-fact-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ember-search-bar {
+  display: flex;
+  gap: 8px;
+}
+
+.ember-search-bar .studio-input {
+  flex: 1;
+}
+
+.ember-search-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+}
+
+.ember-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.ember-hit-card {
+  background: var(--bg-rail);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ember-hit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ember-hit-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.ember-score-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--ember-bg);
+  color: var(--ember-accent);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+}
+
+.ember-score-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+}
+
+.ember-hit-snippet {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  font-family: "Roboto Mono", ui-monospace, monospace;
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+/* ==========================================================================
    Responsive Breakpoints & Mobile Touch Compatibility
    ========================================================================== */
 @media (hover: none) {
@@ -2237,6 +2674,14 @@ input[type="range"] {
 
   .drive-file-actions {
     justify-content: flex-end;
+  }
+
+  .ember-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ember-add-fact-form {
+    grid-template-columns: 1fr;
   }
 
   .icon-btn {

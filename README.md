@@ -16,6 +16,12 @@ Disclaimer: This project is completely vibe-coded by Gemini 4 Neon and is curren
   - Model-aware **Thinking** settings (`thinkingLevel` for Gemini 4/3/Gemma 4; dynamic `-1` or custom `thinkingBudget` for Gemini 2.5; `includeThoughts`).
   - Live Gemini API SSE streaming (BYOK, stored only in your browser) + live **Sync API** model fetcher + built-in zero-latency simulator.
   - **Google Drive Sync** via Google Identity Services (OAuth 2.0) + Drive API v3, supporting both native `.aistudio.json` and legacy/official Google AI Studio Drive files (`chunkedPrompt.chunks`, MakerSuite formats).
+- **Ember v4 Memory (WebGPU-Accelerated Hierarchical Context Compression)**:
+  - Compresses 100k–1M+ token chats down to a user-configurable active budget (default `6,000 tok`) before sending to the Gemini API or simulator.
+  - **WebGPU Packed INT8 Compute Engine**: packs 4× INT8 concept coordinates per `u32` on the browser GPU (`@compute @workgroup_size(64)` WGSL shader with `extractBits`) with `O(delta)` incremental buffer uploads and automatic CPU fallback when `navigator.gpu` is unavailable.
+  - **Run Settings Card** (`Ember v4 Memory`): toggle on/off, toggle **WebGPU acceleration**, tune Active Budget (`2k–32k`), Hot Recent Turns (`2–12`), Top-K Retrieved Scenes (`1–8`), Scene Window (`±1/±2/±4`), and Semantic Backend (`Hybrid INT8 (WebGPU/CPU)`, `Gemini Dense + Hybrid`, or `Local CUDA GPU Bridge`).
+  - **Dedicated `Ember` Inspector Tab/Modal**: 3-tab cockpit with **Overview & Payload Preview** (live compression ratio, KV-cache footprint, budget breakdown bar, exact payload inspector), **World-State Fact Ledger** (auto-extracted `EXACT` / `ENTITY` / `STATE` facts + manual Pin/Add/Delete persisted in IndexedDB), and **Memory Search** (sub-millisecond hybrid INT8 + BM25 search with one-click Jump to Turn).
+  - **Optional Local CUDA GPU Bridge**: run `python .\ai-studio-turbo\ember_bridge.py` to connect `Local CUDA GPU Bridge` mode to Neuronlab's real RTX GPU `ember_v4_contrastive_d2560_g8.nemb2` encoder (~222 MiB VRAM).
 - **Phone & Tablet Compatible**:
   - `100dvh` + `visualViewport` virtual-keyboard handling, safe-area insets, GPU slide-over drawers, and iOS Safari 16px anti-zoom inputs.
 

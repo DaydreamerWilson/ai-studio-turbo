@@ -29,14 +29,17 @@
     });
   }
 
-  function buildSimulatedReply(prompt, session, settings) {
+  function buildSimulatedReply(prompt, session, settings, emberMeta = null) {
     const p = (prompt || "").toLowerCase();
     const totalTurns = session.turns.length;
     const totalTokens = session.totalTokens.toLocaleString();
+    const emberNote = emberMeta
+      ? `\nEmber v4 Memory [${emberMeta.backendUsed}]: ${emberMeta.fullTokens.toLocaleString()} -> ${emberMeta.sentTokens.toLocaleString()} tok (${emberMeta.savingsRatio.toFixed(1)}x compression, ${emberMeta.queryMs.toFixed(2)} ms | ${emberMeta.stats.numPages} concept pages, ${emberMeta.stats.numFacts} ledger facts, ${emberMeta.retrievedCount} retrieved scenes).`
+      : "";
 
     if (settings.structuredOutput) {
       return {
-        thought: `User requested a response with Structured Output (JSON) enabled.\nCurrent context: ${totalTurns} turns (${totalTokens} tokens).\nFormatting response strictly as valid JSON schema.`,
+        thought: `User requested a response with Structured Output (JSON) enabled.\nCurrent context: ${totalTurns} turns (${totalTokens} tokens).${emberNote}\nFormatting response strictly as valid JSON schema.`,
         content: [
           "```json",
           JSON.stringify(
@@ -47,11 +50,23 @@
                 turnsInWindow: totalTurns,
                 estimatedTokens: session.totalTokens,
                 virtualized: true,
+                emberMemory: emberMeta
+                  ? {
+                      enabled: true,
+                      backend: emberMeta.backendUsed,
+                      sentTokens: emberMeta.sentTokens,
+                      savedTokens: emberMeta.savedTokens,
+                      savingsRatio: Number(emberMeta.savingsRatio.toFixed(2)),
+                      queryMs: Number(emberMeta.queryMs.toFixed(2)),
+                      factsTracked: emberMeta.stats.numFacts,
+                      retrievedScenes: emberMeta.retrievedCount,
+                    }
+                  : { enabled: false },
               },
               answer: `Processed your prompt ("${prompt.slice(0, 80)}${prompt.length > 80 ? "..." : ""}") with zero DOM lag.`,
               highlights: [
                 "O(log N) Fenwick-tree virtual scroll offset resolution",
-                "Bounded LRU Markdown HTML cache",
+                "Ember v4 concept-page + Fact Ledger context compression",
                 "Automatic mega-message chunking for 200k+ char turns",
               ],
             },
@@ -65,7 +80,7 @@
 
     if (p.includes("fenwick") || p.includes("virtual") || p.includes("lag") || p.includes("architecture")) {
       return {
-        thought: `Analyzing the user's question about dynamic-height virtual scrolling.\nKey architectural pillars to cover:\n1. Why naive chat DOMs collapse past ~50k tokens.\n2. Fenwick Tree (Binary Indexed Tree) for O(log N) prefix sums & binary lifting.\n3. Mega-message chunking so single huge turns don't break virtualization.\n4. ResizeObserver + anchor compensation to stop scroll jump.`,
+        thought: `Analyzing the user's question about dynamic-height virtual scrolling.${emberNote}\nKey architectural pillars to cover:\n1. Why naive chat DOMs collapse past ~50k tokens.\n2. Fenwick Tree (Binary Indexed Tree) for O(log N) prefix sums & binary lifting.\n3. Mega-message chunking so single huge turns don't break virtualization.\n4. ResizeObserver + anchor compensation to stop scroll jump.`,
         content: `### Why Fenwick Trees Keep Long-Context AI UIs at 60 FPS
 
 When a conversation reaches **500k–2M tokens**, standard chat UIs stall because every scroll or keystroke forces the browser to lay out tens of thousands of DOM nodes.
@@ -100,7 +115,7 @@ function findIndexAtOffset(tree, size, targetPx) {
 
     if (p.includes("table") || p.includes("benchmark") || p.includes("c++") || p.includes("rust")) {
       return {
-        thought: `Preparing a structured comparison table and benchmark snippet covering C++, Rust, and TypeScript parsing throughput.`,
+        thought: `Preparing a structured comparison table and benchmark snippet covering C++, Rust, and TypeScript parsing throughput.${emberNote}`,
         content: `### High-Throughput Parser Comparison
 
 | Language | Throughput (MB/s) | Memory Control | SIMD Ergonomics | Typical Use Case |
@@ -132,18 +147,37 @@ Notice how both the table and syntax-highlighted code block are compiled once an
     if (settings.grounding) toolsActive.push("Google Search Grounding");
     if (settings.codeExecution) toolsActive.push("Code Execution");
 
+    let emberSection = "";
+    if (emberMeta) {
+      const hitLines = emberMeta.retrievedHits
+        .slice(0, 3)
+        .map(
+          (h, i) =>
+            `  ${i + 1}. **Turn ${h.turnIndex + 1}** (\`score=${Number(h.score || 0).toFixed(2)}\`, \`sem=${Number(h.semCos || 0).toFixed(2)}\`, \`lex=${Number(h.lexNorm || 0).toFixed(2)}\`) — _"${String(h.text || "").replace(/\s+/g, " ").slice(0, 110)}…"_`
+        )
+        .join("\n");
+      const ledgerPreview = emberMeta.ledgerText
+        ? `\n- **Active Fact Ledger (${emberMeta.stats.numFacts} tracked)**:\n${emberMeta.ledgerText
+            .split("\n")
+            .slice(0, 4)
+            .map((l) => `  ${l}`)
+            .join("\n")}`
+        : "";
+      emberSection = `\n#### Ember v4 Memory Active (${emberMeta.backendUsed})\n- **Payload sent to model**: **${emberMeta.sentTokens.toLocaleString()} tok** out of **${emberMeta.fullTokens.toLocaleString()} tok** (**${emberMeta.savingsRatio.toFixed(1)}×** token reduction, saved **${emberMeta.savedTokens.toLocaleString()} tok** in **${emberMeta.queryMs.toFixed(2)} ms**)\n- **Concept Store**: ${emberMeta.stats.numPages.toLocaleString()} INT8 pages (${(emberMeta.stats.vectorBytes / 1024).toFixed(1)} KB · **${Math.round(emberMeta.stats.kvCompressionRatio).toLocaleString()}×** smaller than FP16 KV-cache)${ledgerPreview}${hitLines ? `\n- **Retrieved Archive Scenes**:\n${hitLines}` : ""}\n`;
+    }
+
     return {
-      thought: `Reviewing conversation context (${totalTurns} turns, ~${totalTokens} tokens).\nModel: ${settings.model} | Temperature: ${settings.temperature} | Top-P: ${settings.topP}.\nFormulating a clear, structured response.`,
+      thought: `Reviewing conversation context (${totalTurns} turns, ~${totalTokens} tokens).${emberNote}\nModel: ${settings.model} | Temperature: ${settings.temperature} | Top-P: ${settings.topP}.\nFormulating a clear, structured response.`,
       content: `### Response (${settings.model})
 
 I received your prompt across a **${totalTokens}-token** active context window (${totalTurns} turns).
 
 - **Prompt summary**: \`${prompt.trim().slice(0, 120)}${prompt.length > 120 ? "..." : ""}\`
 - **Sampling**: \`temp=${settings.temperature}\`, \`topP=${settings.topP}\`, \`maxOutput=${settings.maxOutputTokens}\`
-${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}${session.systemInstruction ? `- **System instruction active**: _"${session.systemInstruction.slice(0, 90)}${session.systemInstruction.length > 90 ? "..." : ""}"_\n` : ""}
+${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}${session.systemInstruction ? `- **System instruction active**: _"${session.systemInstruction.slice(0, 90)}${session.systemInstruction.length > 90 ? "..." : ""}"_\n` : ""}${emberSection}
 #### Live Performance Verification
-1. Check the **FPS / DOM HUD** in the top bar while streaming or scrolling.
-2. Open the **Long-Context Stress Lab** on the left to inject **+1,000 turns**, **+1M tokens**, or a **200k-char single turn**.
+1. Click **Ember** in the top bar to inspect live concept pages, the **World-State Fact Ledger**, and exact API payloads.
+2. Open the **Stress Lab** on the left to inject **+1,000 turns** or **+1M tokens**, then ask about any earlier turn to watch Ember v4 compress the prompt down to ~**${Number(settings.emberBudgetTokens || 6000).toLocaleString()} tok**.
 3. Want real Gemini responses? Paste your Gemini API key in **Run settings → API Connection** (stored only in your browser).`,
     };
   }
@@ -152,12 +186,12 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
    * Streams tokens from either the real Gemini API (if API key provided)
    * or the built-in zero-latency simulator.
    */
-  async function streamResponse({ session, settings, signal, onUpdate }) {
+  async function streamResponse({ session, settings, signal, onUpdate, onEmberMeta }) {
     const apiKey = (settings.apiKey || "").trim();
     if (apiKey) {
-      return streamGeminiAPI({ session, settings, apiKey, signal, onUpdate });
+      return streamGeminiAPI({ session, settings, apiKey, signal, onUpdate, onEmberMeta });
     }
-    return streamSimulator({ session, settings, signal, onUpdate });
+    return streamSimulator({ session, settings, signal, onUpdate, onEmberMeta });
   }
 
   function usesThinkingBudget(model) {
@@ -182,9 +216,16 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
     return cfg;
   }
 
-  async function streamSimulator({ session, settings, signal, onUpdate }) {
+  async function streamSimulator({ session, settings, signal, onUpdate, onEmberMeta }) {
+    let emberMeta = null;
+    if (settings.emberEnabled && AIStudio.EmberMemory) {
+      const pack = await AIStudio.EmberMemory.buildCompressedContext({ session, settings, signal });
+      emberMeta = pack.meta;
+      if (typeof onEmberMeta === "function") onEmberMeta(emberMeta);
+    }
+
     const lastUser = [...session.turns].reverse().find((t) => t.role === "user");
-    const reply = buildSimulatedReply(lastUser ? lastUser.content : "", session, settings);
+    const reply = buildSimulatedReply(lastUser ? lastUser.content : "", session, settings, emberMeta);
     const tc = buildThinkingConfig(settings);
 
     let thoughtSoFar = "";
@@ -214,16 +255,24 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
     }
   }
 
-  async function streamGeminiAPI({ session, settings, apiKey, signal, onUpdate }) {
-    // Only send recent turns up to model context limit (avoid exceeding browser payload limits)
-    const contents = [];
-    for (let i = 0; i < session.turns.length; i++) {
-      const t = session.turns[i];
-      if (t.streaming) continue;
-      contents.push({
-        role: t.role === "user" ? "user" : "model",
-        parts: [{ text: t.content }],
-      });
+  async function streamGeminiAPI({ session, settings, apiKey, signal, onUpdate, onEmberMeta }) {
+    let contents = [];
+    let systemText = (session.systemInstruction || "").trim();
+
+    if (settings.emberEnabled && AIStudio.EmberMemory) {
+      const pack = await AIStudio.EmberMemory.buildCompressedContext({ session, settings, signal });
+      contents = pack.contents;
+      systemText = pack.systemInstruction;
+      if (typeof onEmberMeta === "function") onEmberMeta(pack.meta);
+    } else {
+      for (let i = 0; i < session.turns.length; i++) {
+        const t = session.turns[i];
+        if (t.streaming) continue;
+        contents.push({
+          role: t.role === "user" ? "user" : "model",
+          parts: [{ text: t.content }],
+        });
+      }
     }
 
     const body = {
@@ -236,9 +285,9 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
       },
     };
 
-    if (session.systemInstruction && session.systemInstruction.trim()) {
+    if (systemText) {
       body.systemInstruction = {
-        parts: [{ text: session.systemInstruction.trim() }],
+        parts: [{ text: systemText }],
       };
     }
 
