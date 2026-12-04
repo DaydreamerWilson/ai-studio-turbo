@@ -119,17 +119,30 @@
 
       this.initPromise = (async () => {
         try {
-          const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-          if (!adapter) {
-            this.error = "No WebGPU adapter found";
-            return false;
+          let device = null;
+          let adapterName = "WebGPU Adapter";
+          if (typeof AIStudio.getSharedWebGPU === "function") {
+            const shared = await AIStudio.getSharedWebGPU();
+            if (!shared || !shared.device) {
+              this.error = shared?.error || "No WebGPU adapter found";
+              return false;
+            }
+            device = shared.device;
+            adapterName = shared.adapterName || adapterName;
+          } else {
+            const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+            if (!adapter) {
+              this.error = "No WebGPU adapter found";
+              return false;
+            }
+            const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo().catch(() => null) : null);
+            adapterName =
+              (info && (info.description || info.device || info.architecture || info.vendor)) ||
+              adapterName;
+            device = await adapter.requestDevice();
           }
-          const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo().catch(() => null) : null);
-          this.adapterName =
-            (info && (info.description || info.device || info.architecture || info.vendor)) ||
-            "WebGPU Adapter";
 
-          const device = await adapter.requestDevice();
+          this.adapterName = adapterName;
           device.lost.then(() => {
             this.device = null;
             this.pipeline = null;
@@ -150,6 +163,7 @@
           this.error = err?.message || "WebGPU init failed";
           this.device = null;
           this.pipeline = null;
+          this.initPromise = null;
           return false;
         }
       })();
@@ -285,9 +299,13 @@
         device.queue.submit([encoder.finish()]);
 
         await st.readBuf.mapAsync(global.GPUMapMode.READ, 0, N * 4);
-        const mapped = st.readBuf.getMappedRange(0, N * 4);
-        const result = new Float32Array(mapped.slice(0));
-        st.readBuf.unmap();
+        let result;
+        try {
+          const mapped = st.readBuf.getMappedRange(0, N * 4);
+          result = new Float32Array(mapped.slice(0));
+        } finally {
+          st.readBuf.unmap();
+        }
         return result;
       } catch (err) {
         this.error = err?.message || "WebGPU dispatch error";
@@ -518,6 +536,7 @@
       this.totalTokens = 0;
       this.denseDim = 0;
       this.denseSum = null;
+      this.neuralEncodedCount = 0;
 
       // Pillar 2 & 3: World-State Fact Ledger & Unidirectional Protected-Entity Typo Lock
       this.facts = [];          // { id, category, key, value, sourceTurn, pinned, manual, terms, qVec, scale }
@@ -544,6 +563,7 @@
       this.totalTokens = 0;
       this.denseDim = 0;
       this.denseSum = null;
+      this.neuralEncodedCount = 0;
       this.facts = this.facts.filter((f) => f.manual);
       this.factKeyMap.clear();
       for (let i = 0; i < this.facts.length; i++) {
@@ -805,15 +825,12 @@
       }
     }
 
-    // Neural Ember v4 INT8 WebGPU/CPU embeddings (real trained ember_v4_contrastive_d2560_g8!)
-    async ensureNeuralDenseEmbeddings(useWebGPU = true, maxBatch = 48, signal = null, onProgress = null) {
-      const neural = AIStudio.EmberNeural;
-      if (!neural || !neural.loaded) return false;
+    _ensureNeuralDenseSpace(neural) {
       const targetDim = neural.cfg.d_model; // 2560 (2557 sem + 3 zero-pad for WebGPU u32 alignment)
-      const dSem = targetDim - neural.cfg.meta_dims;
       if (this.denseDim !== targetDim) {
         this.denseDim = targetDim;
         this.denseSum = new Float64Array(targetDim);
+        this.neuralEncodedCount = 0;
         for (let i = 0; i < this.pages.length; i++) {
           this.pages[i].denseQ = null;
           this.pages[i].denseScale = 0;
@@ -821,32 +838,103 @@
         emberWebGPU.destroySessionState(this._gpuDense);
         this._gpuDense = null;
       }
+      return targetDim;
+    }
 
-      const pending = [];
-      for (let i = 0; i < this.pages.length && pending.length < maxBatch; i++) {
-        if (!this.pages[i].denseQ) pending.push(this.pages[i]);
+    // Targeted neural encoding of specific candidate page indices (non-blocking, cached, abortable!)
+    async encodeNeuralPages(pageIndices, useWebGPU = true, signal = null, onProgress = null) {
+      const neural = AIStudio.EmberNeural;
+      if (!neural || !neural.loaded) return 0;
+      const targetDim = this._ensureNeuralDenseSpace(neural);
+      const dSem = targetDim - neural.cfg.meta_dims;
+
+      const todo = [];
+      const seen = new Set();
+      for (let i = 0; i < pageIndices.length; i++) {
+        const pid = pageIndices[i];
+        if (pid < 0 || pid >= this.pages.length || seen.has(pid)) continue;
+        seen.add(pid);
+        if (!this.pages[pid].denseQ) todo.push(this.pages[pid]);
       }
-      if (pending.length === 0) return true;
+      if (todo.length === 0) return 0;
 
-      for (let i = 0; i < pending.length; i++) {
+      const semPad = new Float32Array(targetDim);
+      const gpuSt = this._gpuDense && this._gpuDense.dim === targetDim ? this._gpuDense : null;
+      const wordsPerPage = targetDim >>> 2;
+      let encoded = 0;
+
+      for (let i = 0; i < todo.length; i++) {
         if (signal?.aborted) break;
-        const pg = pending[i];
+        const pg = todo[i];
         const z = await neural.encodeText(pg.text, useWebGPU);
-        const semPad = new Float32Array(targetDim);
+        if (signal?.aborted) break;
+        semPad.fill(0);
         semPad.set(z.subarray(0, dSem), 0);
         const { q, scale } = quantizeInt8(semPad);
         pg.denseQ = q;
         pg.denseScale = scale;
+        this.neuralEncodedCount++;
+        encoded++;
         for (let d = 0; d < dSem; d++) this.denseSum[d] += q[d] * scale;
-        if (onProgress && (i === 0 || (i + 1) % 4 === 0 || i + 1 === pending.length)) {
-          onProgress({ done: i + 1, total: pending.length });
+
+        // Update existing GPU buffer in-place (ZERO destroy/reallocate thrash!)
+        if (gpuSt && emberWebGPU.device && pg.id < gpuSt.capacity) {
+          const u32View = new Uint32Array(q.buffer, q.byteOffset, wordsPerPage);
+          emberWebGPU.device.queue.writeBuffer(gpuSt.packedBuf, pg.id * wordsPerPage * 4, u32View);
+          emberWebGPU.device.queue.writeBuffer(gpuSt.scaleBuf, pg.id * 4, new Float32Array([scale]));
+        }
+
+        if (onProgress) onProgress({ done: i + 1, total: todo.length });
+        // Yield briefly between pages so typing, scrolling, and clicks stay silky 60fps
+        if (i + 1 < todo.length) {
+          await new Promise((r) => setTimeout(r, 0));
         }
       }
-      if (this._gpuDense) {
-        emberWebGPU.destroySessionState(this._gpuDense);
-        this._gpuDense = null;
+      return encoded;
+    }
+
+    // Neural Ember v4 INT8 WebGPU/CPU embeddings (bounded, non-blocking, targeted!)
+    async ensureNeuralDenseEmbeddings(useWebGPU = true, maxBatch = 16, signal = null, onProgress = null) {
+      const neural = AIStudio.EmberNeural;
+      if (!neural || !neural.loaded) return false;
+      this._ensureNeuralDenseSpace(neural);
+
+      const pendingIdx = [];
+      for (let i = 0; i < this.pages.length && pendingIdx.length < maxBatch; i++) {
+        if (!this.pages[i].denseQ) pendingIdx.push(i);
       }
+      if (pendingIdx.length === 0) return true;
+      await this.encodeNeuralPages(pendingIdx, useWebGPU, signal, onProgress);
       return true;
+    }
+
+    // Fast pre-recall candidate selection (O(N) local INT8 + BM25, <1ms) for two-stage neural reranking!
+    getTopCandidatePageIds(queryText, limit = 16, excludeMinTurn = Infinity) {
+      const N = this.pages.length;
+      if (N === 0) return [];
+      if (N <= limit) {
+        const all = [];
+        for (let i = 0; i < N; i++) {
+          if (this.pages[i].turnIndex < excludeMinTurn) all.push(i);
+        }
+        return all;
+      }
+      const { qCentered, lexScores, maxLex } = this._prepareQuery(queryText);
+      const scored = [];
+      for (let i = 0; i < N; i++) {
+        const pg = this.pages[i];
+        if (pg.turnIndex >= excludeMinTurn) continue;
+        let dot = 0;
+        const qv = pg.qVec;
+        for (let d = 0; d < LOCAL_VEC_DIM; d++) dot += qCentered[d] * qv[d];
+        const sem = dot * pg.scale;
+        const lex = lexScores[i] / maxLex;
+        scored.push({ id: i, score: 0.58 * sem + 0.42 * lex + 0.05 * pg.density });
+      }
+      scored.sort((a, b) => b.score - a.score);
+      const out = [];
+      for (let i = 0; i < Math.min(limit, scored.length); i++) out.push(scored[i].id);
+      return out;
     }
 
     async encodeNeuralQuery(queryText, useWebGPU = true) {
@@ -856,8 +944,7 @@
       const dSem = targetDim - neural.cfg.meta_dims;
       const z = await neural.encodeText(queryText, useWebGPU);
       const qVec = new Float32Array(targetDim);
-      let encodedPages = 0;
-      for (let i = 0; i < this.pages.length; i++) if (this.pages[i].denseQ) encodedPages++;
+      const encodedPages = this.neuralEncodedCount;
       const invN = encodedPages > 0 ? 0.25 / encodedPages : 0;
       let ss = 0;
       for (let d = 0; d < dSem; d++) {
@@ -910,8 +997,10 @@
         if (!this.denseSum || this.denseDim !== fv.length) {
           this.denseDim = fv.length;
           this.denseSum = new Float64Array(fv.length);
+          this.neuralEncodedCount = 0;
         }
         for (let d = 0; d < fv.length; d++) this.denseSum[d] += q[d] * scale;
+        this.neuralEncodedCount++;
         count++;
       }
       return count;
@@ -1087,7 +1176,11 @@
       let computeDevice = "CPU INT8";
 
       if (useWebGPU && emberWebGPU.isSupported()) {
-        const hasAllDense = Boolean(denseQueryVec && this.denseDim === denseQueryVec.length && this.pages[0]?.denseQ);
+        const hasAllDense = Boolean(
+          denseQueryVec &&
+          this.denseDim === denseQueryVec.length &&
+          this.neuralEncodedCount === N
+        );
         const gpuScores = await emberWebGPU.scorePages(
           this,
           hasAllDense ? denseQueryVec : qCentered,
@@ -1096,6 +1189,18 @@
         if (gpuScores && gpuScores.length === N) {
           semScores = gpuScores;
           computeDevice = `WebGPU (${emberWebGPU.adapterName || "GPU"})`;
+          // If only a candidate subset has neural denseQ, upgrade those pages seamlessly in O(K)!
+          if (denseQueryVec && !hasAllDense && this.denseDim === denseQueryVec.length && this.neuralEncodedCount > 0) {
+            const excludeMinTurn = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
+            for (let i = 0; i < N; i++) {
+              const pg = this.pages[i];
+              if (pg.turnIndex >= excludeMinTurn || !pg.denseQ || pg.denseQ.length !== denseQueryVec.length) continue;
+              let dot = 0;
+              const qv = pg.denseQ;
+              for (let d = 0; d < qv.length; d++) dot += denseQueryVec[d] * qv[d];
+              semScores[i] = dot * pg.denseScale;
+            }
+          }
         }
       }
 
@@ -1337,7 +1442,7 @@
      * + [Tier-2C Top-K Hybrid Retrieved +-N Scene Windows]
      * + [Tier-1 Hot Sliding Window (last hotTurns verbatim turns)]
      */
-    async buildCompressedContext({ session, settings, queryOverride = null, signal = null }) {
+    async buildCompressedContext({ session, settings, queryOverride = null, signal = null, previewOnly = false }) {
       const tStart = performance.now();
       const idx = this.getIndex(session);
       const turns = (session.turns || []).filter((t) => !t.streaming && (t.content || "").trim().length > 0);
@@ -1390,12 +1495,18 @@
       if (hasEvictedHistory && mode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
         try {
           const useGpu = settings.emberWebGPU !== false;
-          if (!AIStudio.EmberNeural.loaded) {
+          if (!previewOnly && !AIStudio.EmberNeural.loaded && !AIStudio.EmberNeural.lastError) {
             await AIStudio.EmberNeural.load();
           }
           if (AIStudio.EmberNeural.loaded) {
-            await idx.ensureNeuralDenseEmbeddings(useGpu, 48, signal);
-            denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu);
+            if (!previewOnly) {
+              // Fast two-stage: only neural-encode top candidate pages missing denseQ (zero lag!)
+              const cands = idx.getTopCandidatePageIds(queryText, Math.max(16, topK * 4), firstHotTurnIdx);
+              await idx.encodeNeuralPages(cands, useGpu, signal);
+            }
+            if (idx.neuralEncodedCount > 0) {
+              denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu);
+            }
             if (denseQueryVec) {
               const nst = AIStudio.EmberNeural.getStatus();
               backendUsed = nst.gpuReady && useGpu
@@ -1406,7 +1517,7 @@
         } catch {
           backendUsed = "Hybrid Local INT8 (Ember v4 model unavailable)";
         }
-      } else if (hasEvictedHistory && mode === "local-cuda") {
+      } else if (hasEvictedHistory && !previewOnly && mode === "local-cuda") {
         try {
           const bridgeRes = await this.queryLocalCudaBridge(
             settings.emberCudaUrl,
@@ -1424,7 +1535,7 @@
         } catch {
           backendUsed = "Hybrid Local INT8 (CUDA server offline)";
         }
-      } else if (hasEvictedHistory && mode === "gemini" && (settings.apiKey || "").trim()) {
+      } else if (hasEvictedHistory && !previewOnly && mode === "gemini" && (settings.apiKey || "").trim()) {
         try {
           await idx.ensureGeminiDenseEmbeddings(settings.apiKey.trim(), 32, signal);
           denseQueryVec = await idx.embedGeminiQuery(queryText, settings.apiKey.trim(), signal);

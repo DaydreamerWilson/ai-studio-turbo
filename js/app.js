@@ -120,6 +120,10 @@
     let activeEmberTab = "overview";
     let activeFactCat = "ALL";
     let emberRefreshTimer = null;
+    let emberSearchAbort = null;
+    let emberSearchSeq = 0;
+    let emberNeuralLoadFailed = false;
+    let emberLastSearchKey = "";
 
     // HUD elements
     const perfHud = $("perf-hud");
@@ -818,7 +822,7 @@ for await (const chunk of response) {
         }
         $("code-modal").hidden = true;
         $("drive-modal").hidden = true;
-        $("ember-modal").hidden = true;
+        closeEmberModal();
         closeMobileDrawers();
       }
     });
@@ -1193,10 +1197,11 @@ for await (const chunk of response) {
       clearTimeout(emberRefreshTimer);
       emberRefreshTimer = setTimeout(() => {
         refreshEmberSummaryUI();
-        if (!emberModal.hidden) {
+        // Never auto-retrigger live search on background stats refresh (stops repeated deployment!)
+        if (!emberModal.hidden && activeEmberTab !== "search") {
           renderEmberModalActiveTab();
         }
-      }, 80);
+      }, 120);
     }
 
     function renderEmberStatsFromMeta(meta) {
@@ -1316,6 +1321,7 @@ for await (const chunk of response) {
       const pack = await EmberMemory.buildCompressedContext({
         session,
         settings: previewSettings,
+        previewOnly: true,
       });
       renderEmberStatsFromMeta(pack.meta);
 
@@ -1388,47 +1394,11 @@ for await (const chunk of response) {
         .join("");
     }
 
-    async function runEmberLiveSearch(queryText) {
-      if (!EmberMemory) return;
-      const session = store.getActiveSession();
-      const metaEl = $("ember-search-meta");
-      const resultsEl = $("ember-search-results");
-      const q = (queryText || "").trim();
-      if (!q) {
-        metaEl.textContent = "Enter a query to run Ember v4 hybrid INT8 semantic + BM25 retrieval across all turns.";
-        resultsEl.innerHTML = "";
-        return;
-      }
-
-      const idx = EmberMemory.getIndex(session);
-      const useGpu = store.settings.emberWebGPU !== false;
-      let denseQueryVec = null;
-      if (store.settings.emberMode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
-        if (!AIStudio.EmberNeural.loaded) {
-          metaEl.textContent = "Loading Ember v4 INT8 neural encoder (53.6 MiB · cached once)…";
-          await loadEmberNeuralEncoder();
-        }
-        if (AIStudio.EmberNeural.loaded) {
-          metaEl.textContent = "Encoding archived pages with Ember v4 INT8 neural encoder…";
-          await idx.ensureNeuralDenseEmbeddings(useGpu, 48);
-          denseQueryVec = await idx.encodeNeuralQuery(q, useGpu);
-        }
-      }
-      const { hits, queryMs, computeDevice } = await idx.queryAsync(q, {
-        topK: Math.max(5, Number(store.settings.emberTopK || 4)),
-        expandNeighbors: Number(store.settings.emberExpandNeighbors ?? 2),
-        useWebGPU: useGpu,
-        denseQueryVec,
-      });
-      updateEmberWebGPUChip();
-
-      const label = denseQueryVec ? `Ember v4 Neural INT8 · ${computeDevice}` : computeDevice;
-      metaEl.textContent = `Found ${hits.length} scene windows across ${idx.pages.length.toLocaleString()} INT8 pages in ${queryMs.toFixed(2)} ms (${label}).`;
-      if (hits.length === 0) {
+    function renderEmberSearchHits(hits, resultsEl) {
+      if (!hits || hits.length === 0) {
         resultsEl.innerHTML = '<div class="drive-empty-msg">No indexed pages yet. Add turns or run Stress Lab first.</div>';
         return;
       }
-
       resultsEl.innerHTML = hits
         .map((h, i) => {
           const snippet = Markdown.escapeHtml(String(h.text || "").slice(0, 520));
@@ -1449,6 +1419,96 @@ for await (const chunk of response) {
         .join("");
     }
 
+    function cancelEmberLiveSearch() {
+      if (emberSearchAbort) {
+        emberSearchAbort.abort();
+        emberSearchAbort = null;
+      }
+    }
+
+    async function runEmberLiveSearch(queryText) {
+      if (!EmberMemory) return;
+      cancelEmberLiveSearch();
+      const seq = ++emberSearchSeq;
+      const controller = new AbortController();
+      emberSearchAbort = controller;
+      const { signal } = controller;
+
+      const session = store.getActiveSession();
+      const metaEl = $("ember-search-meta");
+      const resultsEl = $("ember-search-results");
+      const q = (queryText || "").trim();
+      if (!q) {
+        emberLastSearchKey = "";
+        metaEl.textContent = "Enter a query to run Ember v4 hybrid INT8 semantic + BM25 retrieval across all turns.";
+        resultsEl.innerHTML = "";
+        return;
+      }
+
+      const idx = EmberMemory.getIndex(session);
+      const useGpu = store.settings.emberWebGPU !== false;
+      const topK = Math.max(5, Number(store.settings.emberTopK || 4));
+      const expandNeighbors = Number(store.settings.emberExpandNeighbors ?? 2);
+      emberLastSearchKey = `${session?.id || ""}:${idx.pages.length}:${store.settings.emberMode}:${q}`;
+
+      // Stage 1: Instant <1ms Hybrid Local INT8 + BM25 search across ALL pages (zero wait, zero freeze!)
+      const fastRes = await idx.queryAsync(q, {
+        topK,
+        expandNeighbors,
+        useWebGPU: useGpu,
+      });
+      if (signal.aborted || seq !== emberSearchSeq) return;
+      updateEmberWebGPUChip();
+      renderEmberSearchHits(fastRes.hits, resultsEl);
+      metaEl.textContent = `Found ${fastRes.hits.length} scene windows across ${idx.pages.length.toLocaleString()} INT8 pages in ${fastRes.queryMs.toFixed(2)} ms (${fastRes.computeDevice}).`;
+
+      // Stage 2: Optional Targeted Ember v4 Neural Rerank (loads ONCE, encodes only top candidates, cached!)
+      if (store.settings.emberMode === "ember-v4-webgpu" && AIStudio.EmberNeural && idx.pages.length > 0) {
+        if (!AIStudio.EmberNeural.loaded) {
+          if (emberNeuralLoadFailed) {
+            metaEl.textContent += " · Neural model offline (click Retry in Settings to load).";
+            return;
+          }
+          metaEl.textContent = `Showing instant results (${fastRes.queryMs.toFixed(1)} ms) · Loading Ember v4 INT8 encoder once…`;
+          const ok = await loadEmberNeuralEncoder(false);
+          if (signal.aborted || seq !== emberSearchSeq || !ok) return;
+        }
+
+        const tNeural0 = performance.now();
+        // Only neural-encode up to 16 top candidate pages (or all pages for small chats <= 24 pages)
+        const candLimit = idx.pages.length <= 24 ? idx.pages.length : Math.max(16, topK * 3);
+        const candIds = idx.getTopCandidatePageIds(q, candLimit);
+        const uncachedCount = candIds.reduce((n, pid) => n + (idx.pages[pid]?.denseQ ? 0 : 1), 0);
+
+        if (uncachedCount > 0) {
+          await idx.encodeNeuralPages(candIds, useGpu, signal, ({ done, total }) => {
+            if (!signal.aborted && seq === emberSearchSeq) {
+              metaEl.textContent = `Reranking with Ember v4 Neural INT8 (${done}/${total} pages cached)…`;
+            }
+          });
+          if (signal.aborted || seq !== emberSearchSeq) return;
+        }
+
+        const denseQueryVec = await idx.encodeNeuralQuery(q, useGpu);
+        if (signal.aborted || seq !== emberSearchSeq || !denseQueryVec) return;
+
+        const neuralRes = await idx.queryAsync(q, {
+          topK,
+          expandNeighbors,
+          useWebGPU: useGpu,
+          denseQueryVec,
+        });
+        if (signal.aborted || seq !== emberSearchSeq) return;
+        const totalNeuralMs = performance.now() - tNeural0;
+        const nst = AIStudio.EmberNeural.getStatus();
+        const label = nst.gpuReady && useGpu
+          ? `Ember v4 Neural INT8 · WebGPU (${nst.adapterName || "GPU"})`
+          : "Ember v4 Neural INT8 · CPU";
+        metaEl.textContent = `Found ${neuralRes.hits.length} scene windows across ${idx.pages.length.toLocaleString()} pages (${idx.neuralEncodedCount}/${idx.pages.length} neural-cached) in ${totalNeuralMs.toFixed(1)} ms (${label}).`;
+        renderEmberSearchHits(neuralRes.hits, resultsEl);
+      }
+    }
+
     function renderEmberModalActiveTab() {
       document.querySelectorAll("[data-ember-tab]").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.emberTab === activeEmberTab);
@@ -1463,8 +1523,16 @@ for await (const chunk of response) {
         renderEmberLedgerTab();
       } else if (activeEmberTab === "search") {
         const q = $("ember-search-input").value.trim();
-        if (q) runEmberLiveSearch(q);
+        const session = store.getActiveSession();
+        const idx = session ? EmberMemory.getIndex(session) : null;
+        const key = `${session?.id || ""}:${idx?.pages.length || 0}:${store.settings.emberMode}:${q}`;
+        if (q && key !== emberLastSearchKey) runEmberLiveSearch(q);
       }
+    }
+
+    function closeEmberModal() {
+      cancelEmberLiveSearch();
+      emberModal.hidden = true;
     }
 
     function openEmberModal(tab = "overview") {
@@ -1479,9 +1547,9 @@ for await (const chunk of response) {
       closeMobileDrawers();
       openEmberModal("overview");
     });
-    $("close-ember-modal").addEventListener("click", () => (emberModal.hidden = true));
+    $("close-ember-modal").addEventListener("click", closeEmberModal);
     emberModal.addEventListener("click", (e) => {
-      if (e.target === emberModal) emberModal.hidden = true;
+      if (e.target === emberModal) closeEmberModal();
     });
 
     document.querySelectorAll("[data-ember-tab]").forEach((btn) => {
@@ -1587,25 +1655,34 @@ for await (const chunk of response) {
       }
     }
 
-    async function loadEmberNeuralEncoder() {
+    async function loadEmberNeuralEncoder(isManualRetry = false) {
       const neural = AIStudio.EmberNeural;
       if (!neural || neural.loaded) {
         updateEmberNeuralUI();
         return Boolean(neural?.loaded);
       }
+      if (isManualRetry) emberNeuralLoadFailed = false;
+      // Coalesce concurrent calls without triggering duplicate downloads or toast spam!
+      const alreadyInFlight = Boolean(neural.loadingPromise);
       try {
-        await neural.load("models/ember_v4_enc_int8.bin", (p) => updateEmberNeuralUI(p));
+        await neural.load("models/ember_v4_enc_int8.bin", alreadyInFlight ? null : (p) => updateEmberNeuralUI(p));
+        emberNeuralLoadFailed = false;
         updateEmberNeuralUI();
-        const st = neural.getStatus();
-        showToast(
-          st.gpuReady
-            ? `Ember v4 INT8 neural encoder loaded on WebGPU (${st.adapterName || "GPU"})`
-            : "Ember v4 INT8 neural encoder loaded (CPU INT8)"
-        );
+        if (!alreadyInFlight) {
+          const st = neural.getStatus();
+          showToast(
+            st.gpuReady
+              ? `Ember v4 INT8 neural encoder loaded on WebGPU (${st.adapterName || "GPU"})`
+              : "Ember v4 INT8 neural encoder loaded (CPU INT8)"
+          );
+        }
         return true;
       } catch (err) {
+        emberNeuralLoadFailed = true;
         updateEmberNeuralUI();
-        showToast(err?.message || "Could not load Ember v4 neural encoder");
+        if (!alreadyInFlight) {
+          showToast(err?.message || "Could not load Ember v4 neural encoder");
+        }
         return false;
       }
     }
@@ -1619,7 +1696,7 @@ for await (const chunk of response) {
     });
 
     if (emberLoadNeuralBtn) {
-      emberLoadNeuralBtn.addEventListener("click", loadEmberNeuralEncoder);
+      emberLoadNeuralBtn.addEventListener("click", () => loadEmberNeuralEncoder(true));
     }
 
     emberWebgpuToggle.addEventListener("change", async () => {
@@ -1713,7 +1790,7 @@ for await (const chunk of response) {
       if (!jumpBtn) return;
       const targetTurn = Number(jumpBtn.dataset.jumpTurn);
       const blockIdx = virtualBlocks.findIndex((b) => b.turnIndex === targetTurn);
-      emberModal.hidden = true;
+      closeEmberModal();
       if (blockIdx >= 0) {
         activeSearchKey = virtualBlocks[blockIdx].key;
         vList.scrollToIndex(blockIdx, "center");

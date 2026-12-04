@@ -456,7 +456,57 @@
   `;
 
   /* ========================================================================
+     2b. Shared WebGPU Device Singleton (1 GPUDevice across Neural + Scoring)
+     ======================================================================== */
+  let sharedGpuPromise = null;
+  let sharedGpuState = { device: null, adapterName: "", error: null };
+
+  AIStudio.getSharedWebGPU = async function getSharedWebGPU() {
+    if (sharedGpuState.device) return sharedGpuState;
+    if (typeof navigator === "undefined" || !navigator.gpu) {
+      sharedGpuState = { device: null, adapterName: "", error: "navigator.gpu unavailable" };
+      return sharedGpuState;
+    }
+    if (sharedGpuPromise) return sharedGpuPromise;
+
+    sharedGpuPromise = (async () => {
+      try {
+        const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+        if (!adapter) {
+          sharedGpuState = { device: null, adapterName: "", error: "No WebGPU adapter found" };
+          return sharedGpuState;
+        }
+        const info =
+          adapter.info ||
+          (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo().catch(() => null) : null);
+        const adapterName =
+          (info && (info.description || info.device || info.architecture || info.vendor)) || "WebGPU";
+        const device = await adapter.requestDevice();
+        device.lost.then(() => {
+          sharedGpuState = { device: null, adapterName: "", error: "WebGPU device lost" };
+          sharedGpuPromise = null;
+          if (AIStudio.EmberNeural) AIStudio.EmberNeural._onDeviceLost();
+        });
+        sharedGpuState = { device, adapterName, error: null };
+        return sharedGpuState;
+      } catch (err) {
+        sharedGpuState = { device: null, adapterName: "", error: err?.message || "WebGPU init failed" };
+        sharedGpuPromise = null;
+        return sharedGpuState;
+      }
+    })();
+    return sharedGpuPromise;
+  };
+
+  function yieldToMain() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  /* ========================================================================
      3. Ember v4 Neural Encoder Runtime (WebGPU Primary + CPU Fallback)
+        - ZERO per-call GPUBuffer / GPUBindGroup allocations (all preallocated!)
+        - Single batched GPUComputePass per forward pass (zero pass thrashing)
+        - Releases ~33 MiB of GPU-only CPU weight copies once uploaded to VRAM
      ======================================================================== */
   class EmberV4NeuralEncoder {
     constructor() {
@@ -464,7 +514,7 @@
       this.loadingPromise = null;
       this.cfg = null;
       this.tokenizer = null;
-      this.tensors = null; // name -> TypedArray view (zero-copy into raw ArrayBuffer)
+      this.tensors = null;
       this.rawBuffer = null;
 
       // WebGPU state
@@ -473,10 +523,49 @@
       this.pipelines = null;
       this.gpuWeights = null;
       this.gpuScratch = null;
+      this.gpuUniforms = null;
+      this.gpuBindGroups = null;
+      this._lastGpuS = -1;
+      this._cpuScratch = null;
       this.gpuReady = false;
       this.busy = Promise.resolve();
       this.modelUrl = MODEL_URL_DEFAULT;
       this.lastError = null;
+    }
+
+    _onDeviceLost() {
+      this.gpuReady = false;
+      this.device = null;
+      this.pipelines = null;
+      this.gpuWeights = null;
+      this.gpuScratch = null;
+      this.gpuUniforms = null;
+      this.gpuBindGroups = null;
+      this._lastGpuS = -1;
+      // If CPU weight copies were released after GPU upload, mark unloaded so next call reloads from CacheStorage cleanly
+      if (!this.tensors || !this.tensors["enc.0.wq.r.q"]) {
+        this.loaded = false;
+      }
+    }
+
+    disposeGPU() {
+      const destroyMap = (obj) => {
+        if (!obj) return;
+        for (const v of Object.values(obj)) {
+          try {
+            if (v && typeof v.destroy === "function") v.destroy();
+          } catch {}
+        }
+      };
+      destroyMap(this.gpuWeights);
+      destroyMap(this.gpuScratch);
+      destroyMap(this.gpuUniforms);
+      this.gpuWeights = null;
+      this.gpuScratch = null;
+      this.gpuUniforms = null;
+      this.gpuBindGroups = null;
+      this._lastGpuS = -1;
+      this.gpuReady = false;
     }
 
     getStatus() {
@@ -554,7 +643,7 @@
         const ab = await res.arrayBuffer();
         if (cache) {
           try {
-            await cache.put(url, new Response(ab.slice(0)));
+            await cache.put(url, new Response(ab));
           } catch {}
         }
         return ab;
@@ -563,6 +652,7 @@
       const reader = res.body.getReader();
       const chunks = [];
       let loaded = 0;
+      let lastPct = -1;
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -570,20 +660,25 @@
         loaded += value.byteLength;
         if (onProgress) {
           const pct = Math.min(84, Math.round((loaded / Math.max(1, total)) * 84));
-          const mb = (loaded / (1024 * 1024)).toFixed(1);
-          const totMb = (total / (1024 * 1024)).toFixed(1);
-          onProgress({ stage: `Downloading Ember v4 INT8 (${mb} / ${totMb} MiB)…`, pct });
+          if (pct !== lastPct) {
+            lastPct = pct;
+            const mb = (loaded / (1024 * 1024)).toFixed(1);
+            const totMb = (total / (1024 * 1024)).toFixed(1);
+            onProgress({ stage: `Downloading Ember v4 INT8 (${mb} / ${totMb} MiB)…`, pct });
+          }
         }
       }
       const merged = new Uint8Array(loaded);
       let off = 0;
-      for (const ch of chunks) {
-        merged.set(ch, off);
-        off += ch.byteLength;
+      for (let i = 0; i < chunks.length; i++) {
+        merged.set(chunks[i], off);
+        off += chunks[i].byteLength;
+        chunks[i] = null;
       }
+      chunks.length = 0;
       if (cache) {
         try {
-          await cache.put(url, new Response(merged.buffer.slice(0)));
+          await cache.put(url, new Response(merged));
         } catch {
           // Ignore quota errors on private/mobile tabs
         }
@@ -618,24 +713,33 @@
         }
       }
       this.tokenizer = new EmberBpeTokenizer(this.tensors["bpe.merges"]);
+      const Smax = this.cfg.max_window_len || 128;
+      const D = this.cfg.d_model;
+      const Dcut = this.cfg.cut_dim;
+      const Dsem = D - this.cfg.meta_dims;
+      this._cpuScratch = {
+        emb: new Float32Array(Smax * D),
+        hNorm: new Float32Array(Smax * D),
+        rawU: new Float32Array(Smax * Dcut),
+        uNorm: new Float32Array(Smax * Dcut),
+        pCut: new Float32Array(Smax),
+        scores: new Float32Array(Smax),
+        pooled: new Float32Array(D),
+        zSem: new Float32Array(Dsem),
+      };
     }
 
     async _initWebGPU() {
-      if (typeof navigator === "undefined" || !navigator.gpu) {
+      const shared = await AIStudio.getSharedWebGPU();
+      if (!shared || !shared.device) {
         this.gpuReady = false;
+        this.lastError = shared?.error || null;
         return false;
       }
       try {
-        const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-        if (!adapter) return false;
-        const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo().catch(() => null) : null);
-        this.adapterName =
-          (info && (info.description || info.device || info.architecture || info.vendor)) || "WebGPU";
-        const device = await adapter.requestDevice();
-        device.lost.then(() => {
-          this.gpuReady = false;
-          this.device = null;
-        });
+        this.disposeGPU();
+        const device = shared.device;
+        this.adapterName = shared.adapterName || "WebGPU";
 
         const mod = device.createShaderModule({ code: WGSL_EMBER_V4_KERNELS });
         const mkPipe = (entryPoint) =>
@@ -659,7 +763,7 @@
           return b;
         };
 
-        // Upload all layer weights & heads (keep 21 MiB tok_emb in CPU RAM for instant row lookup!)
+        // Upload all layer weights & heads (keep 21 MiB tok_emb in CPU RAM for instant row lookup)
         this.gpuWeights = {};
         for (const [name, arr] of Object.entries(this.tensors)) {
           if (name === "bpe.merges" || name.startsWith("tok_emb") || name === "w_meta" || name === "b_meta" || name === "pool_w") {
@@ -667,15 +771,15 @@
           }
           this.gpuWeights[name] = uploadBuf(arr);
         }
-        // Dummy 4-byte buffer for unused residual/bias bindings
         this.gpuWeights["_dummy"] = device.createBuffer({ size: 16, usage: U.STORAGE | U.COPY_DST });
 
         // Preallocate reusable GPU activation scratch buffers for S_max = max_window_len (128)
-        const Smax = this.cfg.max_window_len;
-        const D = this.cfg.d_model;
-        const F = this.cfg.ffn_dim;
-        const Dcut = this.cfg.cut_dim;
-        const Dsem = D - this.cfg.meta_dims;
+        const cfg = this.cfg;
+        const Smax = cfg.max_window_len;
+        const D = cfg.d_model;
+        const F = cfg.ffn_dim;
+        const Dcut = cfg.cut_dim;
+        const Dsem = D - cfg.meta_dims;
         const mkAct = (floats, extra = 0) =>
           device.createBuffer({ size: Math.max(16, floats * 4), usage: U.STORAGE | U.COPY_DST | extra });
 
@@ -697,11 +801,149 @@
           readNorm: device.createBuffer({ size: Smax * D * 4, usage: U.MAP_READ | U.COPY_DST }),
           readCut: device.createBuffer({ size: Smax * Dcut * 4, usage: U.MAP_READ | U.COPY_DST }),
           readSem: device.createBuffer({ size: Dsem * 4, usage: U.MAP_READ | U.COPY_DST }),
-          uBufs: [],
         };
 
+        // Preallocate ALL 13 uniform buffers ONCE (ZERO per-call GPUBuffer creation!)
+        const mkU = (bytes) => device.createBuffer({ size: bytes, usage: U.UNIFORM | U.COPY_DST });
+        this.gpuUniforms = {
+          rms: mkU(16),
+          monR_DD: mkU(32),
+          monR_DF: mkU(32),
+          monR_FD: mkU(32),
+          monL_DD: mkU(32),
+          monL_DD_res: mkU(32),
+          monL_DF: mkU(32),
+          monL_FD_res: mkU(32),
+          rope: mkU(16),
+          mha: mkU(16),
+          swiglu: mkU(16),
+          cut: mkU(16),
+          sem: mkU(16),
+        };
+        device.queue.writeBuffer(this.gpuUniforms.sem, 0, new Uint32Array([1, D, Dsem, 1]));
+
+        // Pre-create ALL BindGroups ONCE (ZERO per-call GPUBindGroup creation!)
+        const P = this.pipelines;
+        const W = this.gpuWeights;
+        const sc = this.gpuScratch;
+        const u = this.gpuUniforms;
+        const bgRms = (xBuf, wBuf, yBuf) =>
+          device.createBindGroup({
+            layout: P.rmsnorm.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u.rms } },
+              { binding: 1, resource: { buffer: xBuf } },
+              { binding: 2, resource: { buffer: wBuf } },
+              { binding: 3, resource: { buffer: yBuf } },
+            ],
+          });
+        const bgMon = (xBuf, prefix, uR, uL, yBuf, resBuf = null) => ({
+          r: device.createBindGroup({
+            layout: P.monarchR.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uR } },
+              { binding: 1, resource: { buffer: xBuf } },
+              { binding: 2, resource: { buffer: W[prefix + ".r.q"] } },
+              { binding: 3, resource: { buffer: W[prefix + ".r.s"] } },
+              { binding: 4, resource: { buffer: sc.h2 } },
+            ],
+          }),
+          l: device.createBindGroup({
+            layout: P.monarchL.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uL } },
+              { binding: 1, resource: { buffer: sc.h2 } },
+              { binding: 2, resource: { buffer: W[prefix + ".l.q"] } },
+              { binding: 3, resource: { buffer: W[prefix + ".l.s"] } },
+              { binding: 4, resource: { buffer: resBuf || W["_dummy"] } },
+              { binding: 5, resource: { buffer: yBuf } },
+            ],
+          }),
+        });
+        const bgRope = (xBuf) =>
+          device.createBindGroup({
+            layout: P.rope.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u.rope } },
+              { binding: 1, resource: { buffer: xBuf } },
+            ],
+          });
+
+        const layers = [];
+        for (let l = 0; l < cfg.enc_layers; l++) {
+          const p = `enc.${l}.`;
+          layers.push({
+            rms1: bgRms(sc.cur, W[p + "norm1"], sc.norm),
+            wq: bgMon(sc.norm, p + "wq", u.monR_DD, u.monL_DD, sc.q),
+            wk: bgMon(sc.norm, p + "wk", u.monR_DD, u.monL_DD, sc.k),
+            wv: bgMon(sc.norm, p + "wv", u.monR_DD, u.monL_DD, sc.v),
+            wo: bgMon(sc.ctx, p + "wo", u.monR_DD, u.monL_DD_res, sc.xMid, sc.cur),
+            rms2: bgRms(sc.xMid, W[p + "norm2"], sc.norm),
+            w_gate: bgMon(sc.norm, p + "w_gate", u.monR_DF, u.monL_DF, sc.gate),
+            w_up: bgMon(sc.norm, p + "w_up", u.monR_DF, u.monL_DF, sc.up),
+            w_down: bgMon(sc.swiglu, p + "w_down", u.monR_FD, u.monL_FD_res, sc.cur, sc.xMid),
+          });
+        }
+        this.gpuBindGroups = {
+          layers,
+          ropeQ: bgRope(sc.q),
+          ropeK: bgRope(sc.k),
+          mha: device.createBindGroup({
+            layout: P.mha.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u.mha } },
+              { binding: 1, resource: { buffer: sc.q } },
+              { binding: 2, resource: { buffer: sc.k } },
+              { binding: 3, resource: { buffer: sc.v } },
+              { binding: 4, resource: { buffer: sc.ctx } },
+            ],
+          }),
+          swiglu: device.createBindGroup({
+            layout: P.swiglu.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u.swiglu } },
+              { binding: 1, resource: { buffer: sc.gate } },
+              { binding: 2, resource: { buffer: sc.up } },
+              { binding: 3, resource: { buffer: sc.swiglu } },
+            ],
+          }),
+          encNorm: bgRms(sc.cur, W["enc_norm"], sc.norm),
+          cut: device.createBindGroup({
+            layout: P.dense.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u.cut } },
+              { binding: 1, resource: { buffer: sc.norm } },
+              { binding: 2, resource: { buffer: W["w_cut.q"] } },
+              { binding: 3, resource: { buffer: W["w_cut.s"] } },
+              { binding: 4, resource: { buffer: W["_dummy"] } },
+              { binding: 5, resource: { buffer: sc.cutOut } },
+            ],
+          }),
+          sem: device.createBindGroup({
+            layout: P.dense.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u.sem } },
+              { binding: 1, resource: { buffer: sc.pooled } },
+              { binding: 2, resource: { buffer: W["w_sem.q"] } },
+              { binding: 3, resource: { buffer: W["w_sem.s"] } },
+              { binding: 4, resource: { buffer: W["b_sem"] } },
+              { binding: 5, resource: { buffer: sc.semOut } },
+            ],
+          }),
+        };
+
+        this._lastGpuS = -1;
         this.device = device;
         this.gpuReady = true;
+
+        // Release ~33 MiB of GPU-only CPU weight copies now that they live in VRAM!
+        // Keep only tiny CPU-needed tensors (tok_emb, pool_w, w_meta, b_meta) as compact copies.
+        const keep = {};
+        for (const key of ["tok_emb.q", "tok_emb.s", "pool_w", "w_meta", "b_meta"]) {
+          if (this.tensors[key]) keep[key] = this.tensors[key].slice();
+        }
+        this.tensors = keep;
+        this.rawBuffer = null;
         return true;
       } catch (err) {
         this.lastError = err?.message || "WebGPU neural init failed";
@@ -718,22 +960,27 @@
       return toks.length > maxLen ? toks.slice(0, maxLen) : toks;
     }
 
-    _lookupEmbeddings(tokens) {
+    _lookupEmbeddingsInto(tokens, dst) {
       const S = tokens.length;
       const D = this.cfg.d_model;
       const V = this.cfg.vocab_size;
       const embQ = this.tensors["tok_emb.q"];
       const embS = this.tensors["tok_emb.s"];
-      const out = new Float32Array(S * D);
       for (let t = 0; t < S; t++) {
         const tid = Math.min(tokens[t], V - 1);
         const sc = embS[tid];
         const srcOff = tid * D;
         const dstOff = t * D;
         for (let d = 0; d < D; d++) {
-          out[dstOff + d] = embQ[srcOff + d] * sc;
+          dst[dstOff + d] = embQ[srcOff + d] * sc;
         }
       }
+      return dst.subarray(0, S * D);
+    }
+
+    _lookupEmbeddings(tokens) {
+      const out = new Float32Array(tokens.length * this.cfg.d_model);
+      this._lookupEmbeddingsInto(tokens, out);
       return out;
     }
 
@@ -748,7 +995,56 @@
       if (useWebGPU && this.gpuReady && this.device) {
         return this._encodeTokensWebGPU(tokens);
       }
+      // If CPU tensors were freed for WebGPU-only mode, reload CPU path transparently if user switched to CPU
+      if (!this.tensors || !this.tensors["enc.0.wq.r.q"]) {
+        if (this.gpuReady && this.device) return this._encodeTokensWebGPU(tokens);
+        throw new Error("CPU weights released; reload model for CPU fallback");
+      }
+      await yieldToMain();
       return this.encodeTokensCPU(tokens);
+    }
+
+    _updateGpuUniformsForS(S) {
+      if (this._lastGpuS === S) return;
+      const dev = this.device;
+      const cfg = this.cfg;
+      const D = cfg.d_model;
+      const H = cfg.num_heads;
+      const dh = D / H;
+      const F = cfg.ffn_dim;
+      const G = cfg.monarch_groups;
+      const Dcut = cfg.cut_dim;
+      const u = this.gpuUniforms;
+
+      const write16 = (buf, a, b, c, d, cFloat = false, dFloat = false) => {
+        const ab = new ArrayBuffer(16);
+        const dv = new DataView(ab);
+        dv.setUint32(0, a, true);
+        dv.setUint32(4, b, true);
+        if (cFloat) dv.setFloat32(8, c, true);
+        else dv.setUint32(8, c, true);
+        if (dFloat) dv.setFloat32(12, d, true);
+        else dv.setUint32(12, d, true);
+        dev.queue.writeBuffer(buf, 0, ab);
+      };
+
+      const kD = D / G;
+      const kF = F / G;
+      const subD = kD / G;
+
+      write16(u.rms, S, D, cfg.rms_eps, 0, true, false);
+      dev.queue.writeBuffer(u.monR_DD, 0, new Uint32Array([S, G, kD, kD, subD, 0, 0, 0]));
+      dev.queue.writeBuffer(u.monR_DF, 0, new Uint32Array([S, G, kD, kD, subD, 0, 0, 0]));
+      dev.queue.writeBuffer(u.monR_FD, 0, new Uint32Array([S, G, kF, kD, subD, 0, 0, 0]));
+      dev.queue.writeBuffer(u.monL_DD, 0, new Uint32Array([S, G, kD, kD, 0, 0, 0, 0]));
+      dev.queue.writeBuffer(u.monL_DD_res, 0, new Uint32Array([S, G, kD, kD, 1, 0, 0, 0]));
+      dev.queue.writeBuffer(u.monL_DF, 0, new Uint32Array([S, G, kD, kF, 0, 0, 0, 0]));
+      dev.queue.writeBuffer(u.monL_FD_res, 0, new Uint32Array([S, G, kD, kD, 1, 0, 0, 0]));
+      write16(u.rope, S, H, dh, cfg.rope_theta, false, true);
+      write16(u.mha, S, H, dh, 1.0 / Math.sqrt(dh), false, true);
+      dev.queue.writeBuffer(u.swiglu, 0, new Uint32Array([S * F, 0, 0, 0]));
+      dev.queue.writeBuffer(u.cut, 0, new Uint32Array([S, D, Dcut, 0]));
+      this._lastGpuS = S;
     }
 
     async _encodeTokensWebGPU(tokens) {
@@ -759,251 +1055,133 @@
 
       try {
         const dev = this.device;
+        if (!dev || !this.gpuReady || !this.gpuBindGroups) {
+          throw new Error("WebGPU encoder not ready");
+        }
         const cfg = this.cfg;
         const S = tokens.length;
         const D = cfg.d_model;
         const H = cfg.num_heads;
         const dh = D / H;
         const F = cfg.ffn_dim;
-        const G = cfg.monarch_groups;
         const Dcut = cfg.cut_dim;
-        const M = cfg.meta_dims;
-        const Dsem = D - M;
+        const Dsem = D - cfg.meta_dims;
         const sc = this.gpuScratch;
-        const W = this.gpuWeights;
         const P = this.pipelines;
-        const U = global.GPUBufferUsage;
+        const BG = this.gpuBindGroups;
+        const cs = this._cpuScratch;
 
-        // Upload token embeddings [S, D]
-        const emb = this._lookupEmbeddings(tokens);
-        dev.queue.writeBuffer(sc.cur, 0, emb);
+        this._updateGpuUniformsForS(S);
 
-        const tmpUniforms = [];
-        const makeU = (arr) => {
-          const b = dev.createBuffer({ size: Math.max(16, arr.byteLength), usage: U.UNIFORM | U.COPY_DST });
-          dev.queue.writeBuffer(b, 0, arr);
-          tmpUniforms.push(b);
-          return b;
-        };
+        // Reuse preallocated CPU scratch buffer (zero GC churn!)
+        const embView = this._lookupEmbeddingsInto(tokens, cs.emb);
+        dev.queue.writeBuffer(sc.cur, 0, embView.buffer, embView.byteOffset, embView.byteLength);
 
+        const wgD = Math.ceil((S * D) / 64);
+        const wgF = Math.ceil((S * F) / 64);
+        const wgRope = Math.ceil((S * H * (dh >>> 1)) / 64);
+        const wgCut = Math.ceil((S * Dcut) / 64);
+
+        // Single batched compute pass for ALL 26 dispatches of the 2-layer Monarch encoder!
         const enc = dev.createCommandEncoder();
+        const pass = enc.beginComputePass();
 
-        const runRms = (xBuf, wBuf, yBuf) => {
-          const uArr = new ArrayBuffer(16);
-          const dv = new DataView(uArr);
-          dv.setUint32(0, S, true);
-          dv.setUint32(4, D, true);
-          dv.setFloat32(8, cfg.rms_eps, true);
-          const u = makeU(new Uint8Array(uArr));
-          const bg = dev.createBindGroup({
-            layout: P.rmsnorm.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: u } },
-              { binding: 1, resource: { buffer: xBuf } },
-              { binding: 2, resource: { buffer: wBuf } },
-              { binding: 3, resource: { buffer: yBuf } },
-            ],
-          });
-          const pass = enc.beginComputePass();
-          pass.setPipeline(P.rmsnorm);
-          pass.setBindGroup(0, bg);
-          pass.dispatchWorkgroups(S);
-          pass.end();
-        };
-
-        const runMonarch = (xBuf, prefix, inD, outD, yBuf, resBuf = null) => {
-          const midD = Math.min(inD, outD);
-          const kIn = inD / G;
-          const kMid = midD / G;
-          const kOut = outD / G;
-          const subS = kMid / G;
-
-          const uR = makeU(new Uint32Array([S, G, kIn, kMid, subS, 0, 0, 0]));
-          const bgR = dev.createBindGroup({
-            layout: P.monarchR.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uR } },
-              { binding: 1, resource: { buffer: xBuf } },
-              { binding: 2, resource: { buffer: W[prefix + ".r.q"] } },
-              { binding: 3, resource: { buffer: W[prefix + ".r.s"] } },
-              { binding: 4, resource: { buffer: sc.h2 } },
-            ],
-          });
-          let pass = enc.beginComputePass();
+        const dispMon = (monBg, wgMid, wgOut) => {
           pass.setPipeline(P.monarchR);
-          pass.setBindGroup(0, bgR);
-          pass.dispatchWorkgroups(Math.ceil((S * midD) / 64));
-          pass.end();
-
-          const uL = makeU(new Uint32Array([S, G, kMid, kOut, resBuf ? 1 : 0, 0, 0, 0]));
-          const bgL = dev.createBindGroup({
-            layout: P.monarchL.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uL } },
-              { binding: 1, resource: { buffer: sc.h2 } },
-              { binding: 2, resource: { buffer: W[prefix + ".l.q"] } },
-              { binding: 3, resource: { buffer: W[prefix + ".l.s"] } },
-              { binding: 4, resource: { buffer: resBuf || W["_dummy"] } },
-              { binding: 5, resource: { buffer: yBuf } },
-            ],
-          });
-          pass = enc.beginComputePass();
+          pass.setBindGroup(0, monBg.r);
+          pass.dispatchWorkgroups(wgMid);
           pass.setPipeline(P.monarchL);
-          pass.setBindGroup(0, bgL);
-          pass.dispatchWorkgroups(Math.ceil((S * outD) / 64));
-          pass.end();
+          pass.setBindGroup(0, monBg.l);
+          pass.dispatchWorkgroups(wgOut);
         };
 
-        const runRope = (xBuf) => {
-          const uArr = new ArrayBuffer(16);
-          const dv = new DataView(uArr);
-          dv.setUint32(0, S, true);
-          dv.setUint32(4, H, true);
-          dv.setUint32(8, dh, true);
-          dv.setFloat32(12, cfg.rope_theta, true);
-          const u = makeU(new Uint8Array(uArr));
-          const bg = dev.createBindGroup({
-            layout: P.rope.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: u } },
-              { binding: 1, resource: { buffer: xBuf } },
-            ],
-          });
-          const pass = enc.beginComputePass();
+        for (let l = 0; l < BG.layers.length; l++) {
+          const L = BG.layers[l];
+          pass.setPipeline(P.rmsnorm);
+          pass.setBindGroup(0, L.rms1);
+          pass.dispatchWorkgroups(S);
+
+          dispMon(L.wq, wgD, wgD);
+          dispMon(L.wk, wgD, wgD);
+          dispMon(L.wv, wgD, wgD);
+
           pass.setPipeline(P.rope);
-          pass.setBindGroup(0, bg);
-          pass.dispatchWorkgroups(Math.ceil((S * H * (dh >>> 1)) / 64));
-          pass.end();
-        };
+          pass.setBindGroup(0, BG.ropeQ);
+          pass.dispatchWorkgroups(wgRope);
+          pass.setBindGroup(0, BG.ropeK);
+          pass.dispatchWorkgroups(wgRope);
 
-        const runDense = (xBuf, wqBuf, wsBuf, biasBuf, yBuf, rows, inD, outD) => {
-          const u = makeU(new Uint32Array([rows, inD, outD, biasBuf ? 1 : 0]));
-          const bg = dev.createBindGroup({
-            layout: P.dense.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: u } },
-              { binding: 1, resource: { buffer: xBuf } },
-              { binding: 2, resource: { buffer: wqBuf } },
-              { binding: 3, resource: { buffer: wsBuf } },
-              { binding: 4, resource: { buffer: biasBuf || W["_dummy"] } },
-              { binding: 5, resource: { buffer: yBuf } },
-            ],
-          });
-          const pass = enc.beginComputePass();
-          pass.setPipeline(P.dense);
-          pass.setBindGroup(0, bg);
-          pass.dispatchWorkgroups(Math.ceil((rows * outD) / 64));
-          pass.end();
-        };
-
-        // 2-Layer Monarch-M2 Causal Encoder
-        for (let l = 0; l < cfg.enc_layers; l++) {
-          const p = `enc.${l}.`;
-          runRms(sc.cur, W[p + "norm1"], sc.norm);
-          runMonarch(sc.norm, p + "wq", D, D, sc.q);
-          runMonarch(sc.norm, p + "wk", D, D, sc.k);
-          runMonarch(sc.norm, p + "wv", D, D, sc.v);
-          runRope(sc.q);
-          runRope(sc.k);
-
-          // Online FlashAttention Causal MHA
-          const uArr = new ArrayBuffer(16);
-          const dv = new DataView(uArr);
-          dv.setUint32(0, S, true);
-          dv.setUint32(4, H, true);
-          dv.setUint32(8, dh, true);
-          dv.setFloat32(12, 1.0 / Math.sqrt(dh), true);
-          const uMha = makeU(new Uint8Array(uArr));
-          const bgMha = dev.createBindGroup({
-            layout: P.mha.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uMha } },
-              { binding: 1, resource: { buffer: sc.q } },
-              { binding: 2, resource: { buffer: sc.k } },
-              { binding: 3, resource: { buffer: sc.v } },
-              { binding: 4, resource: { buffer: sc.ctx } },
-            ],
-          });
-          let pass = enc.beginComputePass();
           pass.setPipeline(P.mha);
-          pass.setBindGroup(0, bgMha);
+          pass.setBindGroup(0, BG.mha);
           pass.dispatchWorkgroups(S, H);
-          pass.end();
 
-          runMonarch(sc.ctx, p + "wo", D, D, sc.xMid, sc.cur);
-          runRms(sc.xMid, W[p + "norm2"], sc.norm);
-          runMonarch(sc.norm, p + "w_gate", D, F, sc.gate);
-          runMonarch(sc.norm, p + "w_up", D, F, sc.up);
+          dispMon(L.wo, wgD, wgD);
 
-          const uSw = makeU(new Uint32Array([S * F, 0, 0, 0]));
-          const bgSw = dev.createBindGroup({
-            layout: P.swiglu.getBindGroupLayout(0),
-            entries: [
-              { binding: 0, resource: { buffer: uSw } },
-              { binding: 1, resource: { buffer: sc.gate } },
-              { binding: 2, resource: { buffer: sc.up } },
-              { binding: 3, resource: { buffer: sc.swiglu } },
-            ],
-          });
-          pass = enc.beginComputePass();
+          pass.setPipeline(P.rmsnorm);
+          pass.setBindGroup(0, L.rms2);
+          pass.dispatchWorkgroups(S);
+
+          dispMon(L.w_gate, wgD, wgF);
+          dispMon(L.w_up, wgD, wgF);
+
           pass.setPipeline(P.swiglu);
-          pass.setBindGroup(0, bgSw);
-          pass.dispatchWorkgroups(Math.ceil((S * F) / 64));
-          pass.end();
+          pass.setBindGroup(0, BG.swiglu);
+          pass.dispatchWorkgroups(wgF);
 
-          runMonarch(sc.swiglu, p + "w_down", F, D, sc.cur, sc.xMid);
+          dispMon(L.w_down, wgD, wgD);
         }
 
-        // Final encoder RMSNorm + Boundary Cut Projection on GPU
-        runRms(sc.cur, W["enc_norm"], sc.norm);
-        runDense(sc.norm, W["w_cut.q"], W["w_cut.s"], null, sc.cutOut, S, D, Dcut);
+        pass.setPipeline(P.rmsnorm);
+        pass.setBindGroup(0, BG.encNorm);
+        pass.dispatchWorkgroups(S);
 
-        enc.copyBufferToBuffer(sc.norm, 0, sc.readNorm, 0, S * D * 4);
-        enc.copyBufferToBuffer(sc.cutOut, 0, sc.readCut, 0, S * Dcut * 4);
+        pass.setPipeline(P.dense);
+        pass.setBindGroup(0, BG.cut);
+        pass.dispatchWorkgroups(wgCut);
+        pass.end();
+
+        const normBytes = S * D * 4;
+        const cutBytes = S * Dcut * 4;
+        enc.copyBufferToBuffer(sc.norm, 0, sc.readNorm, 0, normBytes);
+        enc.copyBufferToBuffer(sc.cutOut, 0, sc.readCut, 0, cutBytes);
         dev.queue.submit([enc.finish()]);
 
         await Promise.all([
-          sc.readNorm.mapAsync(global.GPUMapMode.READ, 0, S * D * 4),
-          sc.readCut.mapAsync(global.GPUMapMode.READ, 0, S * Dcut * 4),
+          sc.readNorm.mapAsync(global.GPUMapMode.READ, 0, normBytes),
+          sc.readCut.mapAsync(global.GPUMapMode.READ, 0, cutBytes),
         ]);
-        const hNormed = new Float32Array(sc.readNorm.getMappedRange(0, S * D * 4).slice(0));
-        const rawU = new Float32Array(sc.readCut.getMappedRange(0, S * Dcut * 4).slice(0));
-        sc.readNorm.unmap();
-        sc.readCut.unmap();
+        const hNormView = cs.hNorm.subarray(0, S * D);
+        const rawUView = cs.rawU.subarray(0, S * Dcut);
+        try {
+          hNormView.set(new Float32Array(sc.readNorm.getMappedRange(0, normBytes)));
+          rawUView.set(new Float32Array(sc.readCut.getMappedRange(0, cutBytes)));
+        } finally {
+          sc.readNorm.unmap();
+          sc.readCut.unmap();
+        }
 
-        // Attention Pooling with Boundary Penalty (tiny S<=128 CPU op, <0.05 ms)
-        const pooled = this._poolHidden(hNormed, rawU, S);
+        // Attention Pooling with Boundary Penalty into reusable cs.pooled
+        const pooled = this._poolHidden(hNormView, rawUView, S);
 
-        // Final 2557-D Semantic Projection on GPU
-        dev.queue.writeBuffer(sc.pooled, 0, pooled);
+        // Final 2557-D Semantic Projection on GPU (preallocated bindGroup!)
+        dev.queue.writeBuffer(sc.pooled, 0, pooled.buffer, pooled.byteOffset, pooled.byteLength);
         const enc2 = dev.createCommandEncoder();
-        const uSem = makeU(new Uint32Array([1, D, Dsem, 1]));
-        const bgSem = dev.createBindGroup({
-          layout: P.dense.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: uSem } },
-            { binding: 1, resource: { buffer: sc.pooled } },
-            { binding: 2, resource: { buffer: W["w_sem.q"] } },
-            { binding: 3, resource: { buffer: W["w_sem.s"] } },
-            { binding: 4, resource: { buffer: W["b_sem"] } },
-            { binding: 5, resource: { buffer: sc.semOut } },
-          ],
-        });
         const pass2 = enc2.beginComputePass();
         pass2.setPipeline(P.dense);
-        pass2.setBindGroup(0, bgSem);
+        pass2.setBindGroup(0, BG.sem);
         pass2.dispatchWorkgroups(Math.ceil(Dsem / 64));
         pass2.end();
         enc2.copyBufferToBuffer(sc.semOut, 0, sc.readSem, 0, Dsem * 4);
         dev.queue.submit([enc2.finish()]);
 
         await sc.readSem.mapAsync(global.GPUMapMode.READ, 0, Dsem * 4);
-        const zSem = new Float32Array(sc.readSem.getMappedRange(0, Dsem * 4).slice(0));
-        sc.readSem.unmap();
+        try {
+          cs.zSem.set(new Float32Array(sc.readSem.getMappedRange(0, Dsem * 4)));
+        } finally {
+          sc.readSem.unmap();
+        }
 
-        for (const u of tmpUniforms) u.destroy();
-
-        return this._finalizeConceptVector(zSem, pooled);
+        return this._finalizeConceptVector(cs.zSem, pooled);
       } finally {
         release();
       }
@@ -1014,9 +1192,9 @@
       const Dcut = this.cfg.cut_dim;
       const poolW = this.tensors["pool_w"];
       const invSqrtD = 1.0 / Math.sqrt(D);
+      const cs = this._cpuScratch;
 
-      // L2-normalize rawU per token
-      const u = new Float32Array(S * Dcut);
+      const u = cs ? cs.uNorm : new Float32Array(S * Dcut);
       for (let t = 0; t < S; t++) {
         let ss = 0;
         const base = t * Dcut;
@@ -1025,7 +1203,7 @@
         for (let c = 0; c < Dcut; c++) u[base + c] = rawU[base + c] * inv;
       }
 
-      const pCut = new Float32Array(S);
+      const pCut = cs ? cs.pCut : new Float32Array(S);
       pCut[S - 1] = 1.0;
       for (let t = 0; t + 1 < S; t++) {
         let dot = 0;
@@ -1035,7 +1213,7 @@
         pCut[t] = 0.5 * (1.0 - dot);
       }
 
-      const scores = new Float32Array(S);
+      const scores = cs ? cs.scores : new Float32Array(S);
       let maxS = -1e30;
       for (let t = 0; t < S; t++) {
         let s = 0;
@@ -1052,7 +1230,8 @@
         sumE += scores[t];
       }
       const invE = 1.0 / (sumE + 1e-12);
-      const pooled = new Float32Array(D);
+      const pooled = cs ? cs.pooled : new Float32Array(D);
+      pooled.fill(0);
       for (let t = 0; t < S; t++) {
         const a = scores[t] * invE;
         const base = t * D;
