@@ -805,6 +805,71 @@
       }
     }
 
+    // Neural Ember v4 INT8 WebGPU/CPU embeddings (real trained ember_v4_contrastive_d2560_g8!)
+    async ensureNeuralDenseEmbeddings(useWebGPU = true, maxBatch = 48, signal = null, onProgress = null) {
+      const neural = AIStudio.EmberNeural;
+      if (!neural || !neural.loaded) return false;
+      const targetDim = neural.cfg.d_model; // 2560 (2557 sem + 3 zero-pad for WebGPU u32 alignment)
+      const dSem = targetDim - neural.cfg.meta_dims;
+      if (this.denseDim !== targetDim) {
+        this.denseDim = targetDim;
+        this.denseSum = new Float64Array(targetDim);
+        for (let i = 0; i < this.pages.length; i++) {
+          this.pages[i].denseQ = null;
+          this.pages[i].denseScale = 0;
+        }
+        emberWebGPU.destroySessionState(this._gpuDense);
+        this._gpuDense = null;
+      }
+
+      const pending = [];
+      for (let i = 0; i < this.pages.length && pending.length < maxBatch; i++) {
+        if (!this.pages[i].denseQ) pending.push(this.pages[i]);
+      }
+      if (pending.length === 0) return true;
+
+      for (let i = 0; i < pending.length; i++) {
+        if (signal?.aborted) break;
+        const pg = pending[i];
+        const z = await neural.encodeText(pg.text, useWebGPU);
+        const semPad = new Float32Array(targetDim);
+        semPad.set(z.subarray(0, dSem), 0);
+        const { q, scale } = quantizeInt8(semPad);
+        pg.denseQ = q;
+        pg.denseScale = scale;
+        for (let d = 0; d < dSem; d++) this.denseSum[d] += q[d] * scale;
+        if (onProgress && (i === 0 || (i + 1) % 4 === 0 || i + 1 === pending.length)) {
+          onProgress({ done: i + 1, total: pending.length });
+        }
+      }
+      if (this._gpuDense) {
+        emberWebGPU.destroySessionState(this._gpuDense);
+        this._gpuDense = null;
+      }
+      return true;
+    }
+
+    async encodeNeuralQuery(queryText, useWebGPU = true) {
+      const neural = AIStudio.EmberNeural;
+      if (!neural || !neural.loaded) return null;
+      const targetDim = neural.cfg.d_model;
+      const dSem = targetDim - neural.cfg.meta_dims;
+      const z = await neural.encodeText(queryText, useWebGPU);
+      const qVec = new Float32Array(targetDim);
+      let encodedPages = 0;
+      for (let i = 0; i < this.pages.length; i++) if (this.pages[i].denseQ) encodedPages++;
+      const invN = encodedPages > 0 ? 0.25 / encodedPages : 0;
+      let ss = 0;
+      for (let d = 0; d < dSem; d++) {
+        const v = z[d] - (this.denseSum ? this.denseSum[d] * invN : 0);
+        qVec[d] = v;
+        ss += v * v;
+      }
+      const inv = 1.0 / Math.sqrt(ss + 1e-12);
+      for (let d = 0; d < dSem; d++) qVec[d] *= inv;
+      return qVec;
+    }
+
     // Optional dense Gemini INT8 embeddings for pages missing denseQ (batched, bounded)
     async ensureGeminiDenseEmbeddings(apiKey, maxNewPages = 48, signal = null) {
       if (!apiKey) return 0;
@@ -1285,7 +1350,7 @@
       const hotTurnsCount = Math.max(1, Number(settings.emberHotTurns || 4));
       const topK = Math.max(1, Number(settings.emberTopK || 4));
       const expandN = Math.max(0, Number(settings.emberExpandNeighbors ?? 2));
-      const mode = settings.emberMode || "hybrid";
+      const mode = settings.emberMode || "ember-v4-webgpu";
 
       // Hot window = last `hotTurnsCount` turns (capped to ~60% of active budget so huge single turns don't blow budget)
       const hotStartIdx = Math.max(0, turns.length - hotTurnsCount);
@@ -1322,7 +1387,26 @@
       let cudaLedger = "";
       let denseQueryVec = null;
 
-      if (hasEvictedHistory && mode === "local-cuda") {
+      if (hasEvictedHistory && mode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
+        try {
+          const useGpu = settings.emberWebGPU !== false;
+          if (!AIStudio.EmberNeural.loaded) {
+            await AIStudio.EmberNeural.load();
+          }
+          if (AIStudio.EmberNeural.loaded) {
+            await idx.ensureNeuralDenseEmbeddings(useGpu, 48, signal);
+            denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu);
+            if (denseQueryVec) {
+              const nst = AIStudio.EmberNeural.getStatus();
+              backendUsed = nst.gpuReady && useGpu
+                ? `Ember v4 Neural INT8 (${nst.adapterName || "WebGPU"})`
+                : "Ember v4 Neural INT8 (CPU)";
+            }
+          }
+        } catch {
+          backendUsed = "Hybrid Local INT8 (Ember v4 model unavailable)";
+        }
+      } else if (hasEvictedHistory && mode === "local-cuda") {
         try {
           const bridgeRes = await this.queryLocalCudaBridge(
             settings.emberCudaUrl,
@@ -1373,7 +1457,7 @@
           });
           retrievedHits = qr.hits;
           queryMs = qr.queryMs;
-          if (qr.computeDevice && !backendUsed.includes("CUDA")) {
+          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v4 Neural")) {
             backendUsed = `${backendUsed} · ${qr.computeDevice}`;
           }
           ledgerText = idx.formatFactLedger(Math.floor(memBudgetChars * 0.34), queryText);

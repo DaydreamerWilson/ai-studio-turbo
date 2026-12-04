@@ -11,6 +11,7 @@
   <script src="js/markdown.js" defer></script>
   <script src="js/virtual-list.js" defer></script>
   <script src="js/store.js" defer></script>
+  <script src="js/ember-neural.js" defer></script>
   <script src="js/ember.js" defer></script>
   <script src="js/engine.js" defer></script>
   <script src="js/drive.js" defer></script>
@@ -476,10 +477,21 @@
             <div class="setting-row">
               <label class="sub-label" for="ember-mode-select">Semantic backend</label>
               <select id="ember-mode-select" class="compact-select">
-                <option value="hybrid" selected>Hybrid INT8 (WebGPU/CPU)</option>
+                <option value="ember-v4-webgpu" selected>Ember v4 Neural (INT8)</option>
+                <option value="hybrid">Hybrid Fast (No Download)</option>
                 <option value="gemini">Gemini Dense + Hybrid</option>
                 <option value="local-cuda">Local CUDA GPU Bridge</option>
               </select>
+            </div>
+
+            <div class="ember-neural-box" id="ember-neural-box">
+              <div class="setting-row">
+                <span class="ember-neural-status" id="ember-neural-status">Ember v4 INT8 (53.6 MiB · cached once)</span>
+                <button type="button" class="icon-btn sm" id="ember-load-neural-btn" title="Download &amp; initialize trained Ember v4 INT8 neural encoder">Load</button>
+              </div>
+              <div class="ember-neural-track" id="ember-neural-track" hidden>
+                <div class="ember-neural-fill" id="ember-neural-fill" style="width: 0%"></div>
+              </div>
             </div>
 
             <div class="setting-row">

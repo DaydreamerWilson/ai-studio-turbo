@@ -104,6 +104,11 @@
     const emberTopkVal = $("ember-topk-val");
     const emberExpandSelect = $("ember-expand-select");
     const emberModeSelect = $("ember-mode-select");
+    const emberNeuralBox = $("ember-neural-box");
+    const emberNeuralStatus = $("ember-neural-status");
+    const emberNeuralTrack = $("ember-neural-track");
+    const emberNeuralFill = $("ember-neural-fill");
+    const emberLoadNeuralBtn = $("ember-load-neural-btn");
     const emberWebgpuToggle = $("ember-webgpu-toggle");
     const emberWebgpuChip = $("ember-webgpu-chip");
     const emberCudaUrlWrap = $("ember-cuda-url-wrap");
@@ -410,11 +415,13 @@
       emberTopkSlider.value = String(s.emberTopK || 4);
       emberTopkVal.textContent = String(s.emberTopK || 4);
       emberExpandSelect.value = String(s.emberExpandNeighbors ?? 2);
-      emberModeSelect.value = s.emberMode || "hybrid";
+      emberModeSelect.value = s.emberMode || "ember-v4-webgpu";
       emberWebgpuToggle.checked = s.emberWebGPU !== false;
       emberCudaUrlInput.value = s.emberCudaUrl || "http://127.0.0.1:8787";
       emberCudaUrlWrap.hidden = emberModeSelect.value !== "local-cuda";
+      if (emberNeuralBox) emberNeuralBox.hidden = emberModeSelect.value !== "ember-v4-webgpu";
       updateEmberWebGPUChip();
+      updateEmberNeuralUI();
 
       updateTokenDisplays();
       scheduleEmberStatsRefresh();
@@ -1296,10 +1303,15 @@ for await (const chunk of response) {
         return;
       }
 
-      // Preview locally using hybrid mode (never spends Gemini API quota just for previewing!)
+      // Preview locally without spending Gemini API quota (uses loaded Ember v4 neural encoder if ready!)
+      const neuralReady = Boolean(AIStudio.EmberNeural?.loaded);
       const previewSettings = {
         ...store.settings,
-        emberMode: store.settings.emberMode === "gemini" ? "hybrid" : store.settings.emberMode,
+        emberMode:
+          store.settings.emberMode === "gemini" ||
+          (store.settings.emberMode === "ember-v4-webgpu" && !neuralReady)
+            ? "hybrid"
+            : store.settings.emberMode,
       };
       const pack = await EmberMemory.buildCompressedContext({
         session,
@@ -1389,14 +1401,29 @@ for await (const chunk of response) {
       }
 
       const idx = EmberMemory.getIndex(session);
+      const useGpu = store.settings.emberWebGPU !== false;
+      let denseQueryVec = null;
+      if (store.settings.emberMode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
+        if (!AIStudio.EmberNeural.loaded) {
+          metaEl.textContent = "Loading Ember v4 INT8 neural encoder (53.6 MiB · cached once)…";
+          await loadEmberNeuralEncoder();
+        }
+        if (AIStudio.EmberNeural.loaded) {
+          metaEl.textContent = "Encoding archived pages with Ember v4 INT8 neural encoder…";
+          await idx.ensureNeuralDenseEmbeddings(useGpu, 48);
+          denseQueryVec = await idx.encodeNeuralQuery(q, useGpu);
+        }
+      }
       const { hits, queryMs, computeDevice } = await idx.queryAsync(q, {
         topK: Math.max(5, Number(store.settings.emberTopK || 4)),
         expandNeighbors: Number(store.settings.emberExpandNeighbors ?? 2),
-        useWebGPU: store.settings.emberWebGPU !== false,
+        useWebGPU: useGpu,
+        denseQueryVec,
       });
       updateEmberWebGPUChip();
 
-      metaEl.textContent = `Found ${hits.length} scene windows across ${idx.pages.length.toLocaleString()} INT8 pages in ${queryMs.toFixed(2)} ms (${computeDevice}).`;
+      const label = denseQueryVec ? `Ember v4 Neural INT8 · ${computeDevice}` : computeDevice;
+      metaEl.textContent = `Found ${hits.length} scene windows across ${idx.pages.length.toLocaleString()} INT8 pages in ${queryMs.toFixed(2)} ms (${label}).`;
       if (hits.length === 0) {
         resultsEl.innerHTML = '<div class="drive-empty-msg">No indexed pages yet. Add turns or run Stress Lab first.</div>';
         return;
@@ -1521,11 +1548,79 @@ for await (const chunk of response) {
       }
     }
 
+    function updateEmberNeuralUI(progress = null) {
+      if (!emberNeuralStatus || !emberLoadNeuralBtn) return;
+      const neural = AIStudio.EmberNeural;
+      if (!neural) {
+        emberNeuralStatus.textContent = "Neural runtime unavailable";
+        emberLoadNeuralBtn.disabled = true;
+        return;
+      }
+      if (progress) {
+        emberNeuralStatus.textContent = progress.stage;
+        if (emberNeuralTrack && emberNeuralFill) {
+          emberNeuralTrack.hidden = false;
+          emberNeuralFill.style.width = `${Math.max(0, Math.min(100, progress.pct || 0))}%`;
+        }
+        emberLoadNeuralBtn.disabled = true;
+        emberLoadNeuralBtn.textContent = `${progress.pct || 0}%`;
+        return;
+      }
+      const st = neural.getStatus();
+      if (st.loaded) {
+        emberNeuralStatus.textContent = st.gpuReady
+          ? `Ember v4 INT8 Ready · WebGPU (${st.adapterName || "GPU"})`
+          : "Ember v4 INT8 Ready · CPU";
+        emberLoadNeuralBtn.textContent = "Ready ✓";
+        emberLoadNeuralBtn.disabled = true;
+        if (emberNeuralTrack) emberNeuralTrack.hidden = true;
+      } else if (st.error) {
+        emberNeuralStatus.textContent = `Not loaded (${st.error})`;
+        emberLoadNeuralBtn.textContent = "Retry";
+        emberLoadNeuralBtn.disabled = false;
+        if (emberNeuralTrack) emberNeuralTrack.hidden = true;
+      } else {
+        emberNeuralStatus.textContent = "Ember v4 INT8 (53.6 MiB · cached once)";
+        emberLoadNeuralBtn.textContent = "Load";
+        emberLoadNeuralBtn.disabled = false;
+        if (emberNeuralTrack) emberNeuralTrack.hidden = true;
+      }
+    }
+
+    async function loadEmberNeuralEncoder() {
+      const neural = AIStudio.EmberNeural;
+      if (!neural || neural.loaded) {
+        updateEmberNeuralUI();
+        return Boolean(neural?.loaded);
+      }
+      try {
+        await neural.load("models/ember_v4_enc_int8.bin", (p) => updateEmberNeuralUI(p));
+        updateEmberNeuralUI();
+        const st = neural.getStatus();
+        showToast(
+          st.gpuReady
+            ? `Ember v4 INT8 neural encoder loaded on WebGPU (${st.adapterName || "GPU"})`
+            : "Ember v4 INT8 neural encoder loaded (CPU INT8)"
+        );
+        return true;
+      } catch (err) {
+        updateEmberNeuralUI();
+        showToast(err?.message || "Could not load Ember v4 neural encoder");
+        return false;
+      }
+    }
+
     emberModeSelect.addEventListener("change", () => {
       store.settings.emberMode = emberModeSelect.value;
       emberCudaUrlWrap.hidden = emberModeSelect.value !== "local-cuda";
+      if (emberNeuralBox) emberNeuralBox.hidden = emberModeSelect.value !== "ember-v4-webgpu";
       store.savePrefs();
+      updateEmberNeuralUI();
     });
+
+    if (emberLoadNeuralBtn) {
+      emberLoadNeuralBtn.addEventListener("click", loadEmberNeuralEncoder);
+    }
 
     emberWebgpuToggle.addEventListener("change", async () => {
       store.settings.emberWebGPU = emberWebgpuToggle.checked;

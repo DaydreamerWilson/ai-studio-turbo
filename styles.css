@@ -2150,6 +2150,37 @@ input[type="range"] {
   line-height: 1.4;
 }
 
+.ember-neural-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.ember-neural-status {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+  flex: 1;
+  min-width: 0;
+}
+
+.ember-neural-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  overflow: hidden;
+}
+
+.ember-neural-fill {
+  height: 100%;
+  background: var(--ember-accent);
+  transition: width 0.15s ease;
+}
+
 .ember-open-btn {
   width: 100%;
   justify-content: center;
