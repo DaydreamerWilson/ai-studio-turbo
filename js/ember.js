@@ -522,6 +522,140 @@
   }
 
   /* ========================================================================
+     Content-Addressed Persistent Neural Vector Cache (RAM LRU + IndexedDB)
+     - Guarantees every message/page text is neural-encoded AT MOST ONCE,
+       even across turn edits, regenerations, deletes, and browser reloads!
+     ======================================================================== */
+  function hashPageText(text) {
+    const s = String(text || "");
+    const h1 = fnv1a32(s, 2166136261).toString(36);
+    const h2 = fnv1a32(s, 2654435761).toString(36);
+    return `v4:${h1}_${h2}_${s.length}`;
+  }
+
+  class EmberVecCache {
+    constructor(maxMemEntries = 8192) {
+      this.maxMemEntries = maxMemEntries;
+      this.mem = new Map(); // key -> { q: Int8Array, scale: number, dim: number }
+      this.dbPromise = null;
+      this.pendingWrites = new Map();
+      this.flushTimer = null;
+    }
+
+    _openDB() {
+      if (this.dbPromise) return this.dbPromise;
+      if (typeof indexedDB === "undefined") {
+        this.dbPromise = Promise.resolve(null);
+        return this.dbPromise;
+      }
+      this.dbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open("ember-v4-vec-cache", 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains("vecs")) {
+              db.createObjectStore("vecs");
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      return this.dbPromise;
+    }
+
+    getMem(key, expectedDim) {
+      const hit = this.mem.get(key);
+      if (!hit || (expectedDim && hit.dim !== expectedDim)) return null;
+      // Refresh LRU order
+      this.mem.delete(key);
+      this.mem.set(key, hit);
+      return hit;
+    }
+
+    set(key, q, scale, persist = true) {
+      const rec = { q, scale, dim: q.length };
+      if (this.mem.has(key)) this.mem.delete(key);
+      this.mem.set(key, rec);
+      if (this.mem.size > this.maxMemEntries) {
+        const oldest = this.mem.keys().next().value;
+        this.mem.delete(oldest);
+      }
+      if (persist) {
+        this.pendingWrites.set(key, rec);
+        if (!this.flushTimer) {
+          this.flushTimer = setTimeout(() => this._flushIDB(), 250);
+        }
+      }
+    }
+
+    async _flushIDB() {
+      this.flushTimer = null;
+      if (this.pendingWrites.size === 0) return;
+      const batch = Array.from(this.pendingWrites.entries());
+      this.pendingWrites.clear();
+      const db = await this._openDB();
+      if (!db) return;
+      try {
+        const tx = db.transaction("vecs", "readwrite");
+        const store = tx.objectStore("vecs");
+        for (let i = 0; i < batch.length; i++) {
+          const [key, rec] = batch[i];
+          store.put({ q: rec.q, scale: rec.scale, dim: rec.dim }, key);
+        }
+      } catch {
+        // Ignore quota / private-browsing IndexedDB errors
+      }
+    }
+
+    async getMany(keys, expectedDim) {
+      const result = new Map();
+      const missing = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const hit = this.getMem(k, expectedDim);
+        if (hit) result.set(k, hit);
+        else missing.push(k);
+      }
+      if (missing.length === 0) return result;
+
+      const db = await this._openDB();
+      if (!db) return result;
+      try {
+        await new Promise((resolve) => {
+          const tx = db.transaction("vecs", "readonly");
+          const store = tx.objectStore("vecs");
+          let rem = missing.length;
+          for (let i = 0; i < missing.length; i++) {
+            const key = missing[i];
+            const req = store.get(key);
+            req.onsuccess = () => {
+              const val = req.result;
+              if (val && val.q && (!expectedDim || val.dim === expectedDim)) {
+                const qArr = val.q instanceof Int8Array ? val.q : new Int8Array(val.q);
+                const rec = { q: qArr, scale: Number(val.scale || 0), dim: qArr.length };
+                this.set(key, rec.q, rec.scale, false);
+                result.set(key, rec);
+              }
+              if (--rem === 0) resolve();
+            };
+            req.onerror = () => {
+              if (--rem === 0) resolve();
+            };
+          }
+        });
+      } catch {
+        // Ignore IDB read errors
+      }
+      return result;
+    }
+  }
+
+  const emberVecCache = new EmberVecCache(8192);
+
+  /* ========================================================================
      Ember v4 Session Index (Incremental, Zero-Lag even at 1M+ tokens)
      ======================================================================== */
   class EmberSessionIndex {
@@ -658,12 +792,32 @@
           Math.min(0.45, newEntities * 0.12) +
           density * 0.35;
 
+        const textHash = hashPageText(text);
+        let denseQ = null;
+        let denseScale = 0;
+        // Instantly restore cached neural vector if already encoded before (zero re-encoding after edits/resets!)
+        const cachedVec = emberVecCache.getMem(textHash, this.denseDim || 0);
+        if (cachedVec) {
+          if (this.denseDim === 0) {
+            this.denseDim = cachedVec.dim;
+            this.denseSum = new Float64Array(cachedVec.dim);
+          }
+          if (cachedVec.dim === this.denseDim) {
+            denseQ = cachedVec.q;
+            denseScale = cachedVec.scale;
+            this.neuralEncodedCount++;
+            const dLimit = Math.min(denseQ.length, this.denseSum.length);
+            for (let d = 0; d < dLimit; d++) this.denseSum[d] += denseQ[d] * denseScale;
+          }
+        }
+
         this.pages.push({
           id: pageIdx,
           turnIndex,
           turnId: turn.id,
           role: turn.role,
           text,
+          textHash,
           tokens,
           terms,
           tf,
@@ -671,8 +825,8 @@
           scale,
           density,
           originSalience,
-          denseQ: null,
-          denseScale: 0,
+          denseQ,
+          denseScale,
         });
 
         for (const term of tf.keys()) {
@@ -841,48 +995,74 @@
       return targetDim;
     }
 
-    // Targeted neural encoding of specific candidate page indices (non-blocking, cached, abortable!)
+    // Targeted neural encoding of specific candidate page indices (non-blocking, persistent-cached, abortable!)
     async encodeNeuralPages(pageIndices, useWebGPU = true, signal = null, onProgress = null) {
       const neural = AIStudio.EmberNeural;
       if (!neural || !neural.loaded) return 0;
       const targetDim = this._ensureNeuralDenseSpace(neural);
       const dSem = targetDim - neural.cfg.meta_dims;
 
-      const todo = [];
+      const missing = [];
       const seen = new Set();
       for (let i = 0; i < pageIndices.length; i++) {
         const pid = pageIndices[i];
         if (pid < 0 || pid >= this.pages.length || seen.has(pid)) continue;
         seen.add(pid);
-        if (!this.pages[pid].denseQ) todo.push(this.pages[pid]);
+        if (!this.pages[pid].denseQ) missing.push(this.pages[pid]);
       }
-      if (todo.length === 0) return 0;
+      if (missing.length === 0) return 0;
 
-      const semPad = new Float32Array(targetDim);
       const gpuSt = this._gpuDense && this._gpuDense.dim === targetDim ? this._gpuDense : null;
       const wordsPerPage = targetDim >>> 2;
-      let encoded = 0;
-
-      for (let i = 0; i < todo.length; i++) {
-        if (signal?.aborted) break;
-        const pg = todo[i];
-        const z = await neural.encodeText(pg.text, useWebGPU);
-        if (signal?.aborted) break;
-        semPad.fill(0);
-        semPad.set(z.subarray(0, dSem), 0);
-        const { q, scale } = quantizeInt8(semPad);
+      const attachDense = (pg, q, scale) => {
         pg.denseQ = q;
         pg.denseScale = scale;
         this.neuralEncodedCount++;
-        encoded++;
         for (let d = 0; d < dSem; d++) this.denseSum[d] += q[d] * scale;
-
-        // Update existing GPU buffer in-place (ZERO destroy/reallocate thrash!)
         if (gpuSt && emberWebGPU.device && pg.id < gpuSt.capacity) {
           const u32View = new Uint32Array(q.buffer, q.byteOffset, wordsPerPage);
           emberWebGPU.device.queue.writeBuffer(gpuSt.packedBuf, pg.id * wordsPerPage * 4, u32View);
           emberWebGPU.device.queue.writeBuffer(gpuSt.scaleBuf, pg.id * 4, new Float32Array([scale]));
         }
+      };
+
+      // Step 1: Batch-hydrate any previously encoded pages from RAM / IndexedDB (ZERO neural passes!)
+      const keys = missing.map((pg) => pg.textHash || (pg.textHash = hashPageText(pg.text)));
+      const cachedMap = await emberVecCache.getMany(keys, targetDim);
+      if (signal?.aborted) return 0;
+
+      const todo = [];
+      for (let i = 0; i < missing.length; i++) {
+        const pg = missing[i];
+        const hit = cachedMap.get(pg.textHash);
+        if (hit) {
+          attachDense(pg, hit.q, hit.scale);
+        } else {
+          todo.push(pg);
+        }
+      }
+      if (todo.length === 0) return 0;
+
+      // Step 2: Neural-encode ONLY genuinely never-seen texts (deduping identical pages within batch!)
+      const semPad = new Float32Array(targetDim);
+      let encoded = 0;
+
+      for (let i = 0; i < todo.length; i++) {
+        if (signal?.aborted) break;
+        const pg = todo[i];
+        const memHit = emberVecCache.getMem(pg.textHash, targetDim);
+        if (memHit) {
+          attachDense(pg, memHit.q, memHit.scale);
+          continue;
+        }
+        const z = await neural.encodeText(pg.text, useWebGPU);
+        if (signal?.aborted) break;
+        semPad.fill(0);
+        semPad.set(z.subarray(0, dSem), 0);
+        const { q, scale } = quantizeInt8(semPad);
+        emberVecCache.set(pg.textHash, q, scale, true);
+        attachDense(pg, q, scale);
+        encoded++;
 
         if (onProgress) onProgress({ done: i + 1, total: todo.length });
         // Yield briefly between pages so typing, scrolling, and clicks stay silky 60fps
