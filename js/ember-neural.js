@@ -18,8 +18,8 @@
 
   const AIStudio = (global.AIStudio = global.AIStudio || {});
 
-  const MODEL_URL_DEFAULT = "models/ember_v4_enc_int8.bin";
-  const CACHE_NAME = "ember-v4-weights-v1";
+  const MODEL_URL_DEFAULT = "models/ember_v5_enc_int8.bin";
+  const CACHE_NAME = "ember-v5-weights-v1";
   const SPECIAL_TOKENS = [
     ["<|system|>", 256],
     ["<|user|>", 257],
@@ -626,7 +626,7 @@
           cache = await caches.open(CACHE_NAME);
           const cached = await cache.match(url);
           if (cached && cached.ok) {
-            if (onProgress) onProgress({ stage: "Loading Ember v4 INT8 from browser cache…", pct: 60 });
+            if (onProgress) onProgress({ stage: "Loading Ember v5 INT8 from browser cache…", pct: 60 });
             return cached.arrayBuffer();
           }
         }

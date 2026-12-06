@@ -103,6 +103,7 @@
     const emberTopkSlider = $("ember-topk-slider");
     const emberTopkVal = $("ember-topk-val");
     const emberExpandSelect = $("ember-expand-select");
+    const emberDeliverySelect = $("ember-delivery-select");
     const emberModeSelect = $("ember-mode-select");
     const emberNeuralBox = $("ember-neural-box");
     const emberNeuralStatus = $("ember-neural-status");
@@ -353,6 +354,9 @@
       updateTokenDisplays();
       renderSessionList();
       scheduleEmberStatsRefresh();
+      if (EmberMemory && store.settings.emberEnabled && AIStudio.EmberNeural?.loaded) {
+        EmberMemory.scheduleBackgroundNeuralIndex(session, store.settings);
+      }
     }
 
     function syncSettingsUI() {
@@ -405,13 +409,16 @@
 
       // Sync Ember v4 Memory settings
       const emberOn = Boolean(s.emberEnabled);
+      const effDelivery = EmberMemory ? EmberMemory.resolveDeliveryMode(s) : "native";
+      const deliveryChip = effDelivery === "tool" ? "Active · Tool" : "Active · Native";
       emberEnabledToggle.checked = emberOn;
-      emberStatusChip.textContent = emberOn ? "Active" : "Off";
+      emberStatusChip.textContent = emberOn ? deliveryChip : "Off";
       emberStatusChip.classList.toggle("active", emberOn);
-      emberModalBadge.textContent = emberOn ? "Active" : "Off";
+      emberModalBadge.textContent = emberOn ? deliveryChip : "Off";
       emberModalBadge.classList.toggle("active", emberOn);
       emberSettingsBody.classList.toggle("disabled", !emberOn);
       emberBtn.classList.toggle("active", emberOn);
+      if (emberDeliverySelect) emberDeliverySelect.value = s.emberDelivery || "auto";
       emberBudgetSlider.value = String(s.emberBudgetTokens || 6000);
       emberBudgetVal.textContent = `${Number(s.emberBudgetTokens || 6000).toLocaleString()} tok`;
       emberHotSlider.value = String(s.emberHotTurns || 4);
@@ -1111,6 +1118,7 @@ for await (const chunk of response) {
     thinkingLevelSelect.addEventListener("change", () => {
       store.settings.thinkingLevel = thinkingLevelSelect.value;
       store.savePrefs();
+      syncSettingsUI();
     });
 
     thinkingBudgetToggle.addEventListener("change", () => {
@@ -1118,6 +1126,7 @@ for await (const chunk of response) {
       thinkingBudgetSliderWrap.hidden = !store.settings.setThinkingBudget;
       thinkingDynamicHint.hidden = Boolean(store.settings.setThinkingBudget);
       store.savePrefs();
+      syncSettingsUI();
     });
 
     thinkingBudgetSlider.addEventListener("input", () => {
@@ -1125,6 +1134,7 @@ for await (const chunk of response) {
       thinkingBudgetVal.textContent =
         store.settings.thinkingBudget === 0 ? "0 (Off)" : String(store.settings.thinkingBudget);
       store.savePrefs();
+      syncSettingsUI();
     });
 
     includeThoughtsToggle.addEventListener("change", () => {
@@ -1337,10 +1347,21 @@ for await (const chunk of response) {
         })
         .join("\n");
 
+      const isToolMode = pack.meta.deliveryMode === "tool";
+      const toolsSection = isToolMode
+        ? `\n\n--- tools (On-Demand Ember Function Declarations: ${(pack.tools || []).length}) ---\n` +
+          ((pack.tools || []).length > 0
+            ? (pack.tools || []).map((t) => `  • ${t.name}(${Object.keys(t.parameters?.properties || {}).join(", ")})`).join("\n")
+            : "  (No archived turns yet — tools auto-attach once history exceeds hot window)")
+        : "";
+      const sysHeader = isToolMode
+        ? "--- systemInstruction (On-Demand Ember Tool Manifest — zero passive dump!) ---"
+        : "--- systemInstruction (Canonical Ledger + Origin Anchors + Top-K Retrieved Scenes) ---";
+
       previewEl.textContent =
-        `=== EMBER v4 PAYLOAD (${pack.meta.fullTokens.toLocaleString()} -> ${pack.meta.sentTokens.toLocaleString()} tok | ${formatCompactRatio(pack.meta.savingsRatio)}) ===\n\n` +
-        `--- systemInstruction (Canonical Ledger + Origin Anchors + Top-K Retrieved Scenes) ---\n` +
-        `${sysPreviewStr}\n\n` +
+        `=== EMBER v4 PAYLOAD [${isToolMode ? "ON-DEMAND TOOL" : "NATIVE FEED"}] (${pack.meta.fullTokens.toLocaleString()} -> ${pack.meta.sentTokens.toLocaleString()} tok | ${formatCompactRatio(pack.meta.savingsRatio)}) ===\n\n` +
+        `${sysHeader}\n` +
+        `${sysPreviewStr}${toolsSection}\n\n` +
         `--- contents (Tier-1 Hot Sliding Window: ${pack.contents.length} turns, ${pack.meta.hotTokens.toLocaleString()} tok) ---\n` +
         `${turnsPreview}`;
     }
@@ -1665,9 +1686,12 @@ for await (const chunk of response) {
       // Coalesce concurrent calls without triggering duplicate downloads or toast spam!
       const alreadyInFlight = Boolean(neural.loadingPromise);
       try {
-        await neural.load("models/ember_v4_enc_int8.bin", alreadyInFlight ? null : (p) => updateEmberNeuralUI(p));
+        await neural.load("models/ember_v5_enc_int8.bin", alreadyInFlight ? null : (p) => updateEmberNeuralUI(p));
         emberNeuralLoadFailed = false;
         updateEmberNeuralUI();
+        if (EmberMemory && store.settings.emberEnabled) {
+          EmberMemory.scheduleBackgroundNeuralIndex(store.getActiveSession(), store.settings);
+        }
         if (!alreadyInFlight) {
           const st = neural.getStatus();
           showToast(
@@ -1680,11 +1704,28 @@ for await (const chunk of response) {
       } catch (err) {
         emberNeuralLoadFailed = true;
         updateEmberNeuralUI();
+        if (EmberMemory && store.settings.emberEnabled) {
+          EmberMemory.scheduleBackgroundNeuralIndex(store.getActiveSession(), store.settings);
+        }
         if (!alreadyInFlight) {
           showToast(err?.message || "Could not load Ember v4 neural encoder");
         }
         return false;
       }
+    }
+
+    if (emberDeliverySelect) {
+      emberDeliverySelect.addEventListener("change", () => {
+        store.settings.emberDelivery = emberDeliverySelect.value;
+        store.savePrefs();
+        syncSettingsUI();
+        const eff = EmberMemory ? EmberMemory.resolveDeliveryMode(store.settings) : "native";
+        showToast(
+          eff === "tool"
+            ? "Ember delivery: On-Demand Tool (model calls Ember when needed)"
+            : "Ember delivery: Native Feed (auto-injects compressed memory)"
+        );
+      });
     }
 
     emberModeSelect.addEventListener("change", () => {

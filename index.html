@@ -441,6 +441,15 @@
           </div>
 
           <div class="ember-settings-body" id="ember-settings-body">
+            <div class="setting-row">
+              <label class="sub-label" for="ember-delivery-select" title="Auto uses on-demand Ember tools for Thinking models and native auto-feed for non-thinking models">Delivery mode</label>
+              <select id="ember-delivery-select" class="compact-select">
+                <option value="auto" selected>Auto (Tool for Thinking)</option>
+                <option value="tool">On-Demand Tool</option>
+                <option value="native">Native Feed (Always)</option>
+              </select>
+            </div>
+
             <div class="sub-setting">
               <div class="setting-row">
                 <label class="sub-label" for="ember-budget-slider">Active context budget</label>
@@ -477,7 +486,7 @@
             <div class="setting-row">
               <label class="sub-label" for="ember-mode-select">Semantic backend</label>
               <select id="ember-mode-select" class="compact-select">
-                <option value="ember-v4-webgpu" selected>Ember v4 Neural (INT8)</option>
+                <option value="ember-v4-webgpu" selected>Ember v5 Neural (INT8)</option>
                 <option value="hybrid">Hybrid Fast (No Download)</option>
                 <option value="gemini">Gemini Dense + Hybrid</option>
                 <option value="local-cuda">Local CUDA GPU Bridge</option>

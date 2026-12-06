@@ -35,6 +35,7 @@
     driveAutoSync: true,
     driveReadonly: false,
     emberEnabled: true,
+    emberDelivery: "auto", // "auto" (Tool for Thinking, Native for Non-Thinking) | "tool" | "native"
     emberBudgetTokens: 6000,
     emberHotTurns: 4,
     emberTopK: 4,

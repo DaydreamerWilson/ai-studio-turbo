@@ -149,7 +149,9 @@ Notice how both the table and syntax-highlighted code block are compiled once an
 
     let emberSection = "";
     if (emberMeta) {
-      const hitLines = emberMeta.retrievedHits
+      const isToolMode = emberMeta.deliveryMode === "tool";
+      const calls = Array.isArray(emberMeta.toolCalls) ? emberMeta.toolCalls : [];
+      const hitLines = (emberMeta.retrievedHits || [])
         .slice(0, 3)
         .map(
           (h, i) =>
@@ -163,7 +165,15 @@ Notice how both the table and syntax-highlighted code block are compiled once an
             .map((l) => `  ${l}`)
             .join("\n")}`
         : "";
-      emberSection = `\n#### Ember v4 Memory Active (${emberMeta.backendUsed})\n- **Payload sent to model**: **${emberMeta.sentTokens.toLocaleString()} tok** out of **${emberMeta.fullTokens.toLocaleString()} tok** (**${emberMeta.savingsRatio.toFixed(1)}×** token reduction, saved **${emberMeta.savedTokens.toLocaleString()} tok** in **${emberMeta.queryMs.toFixed(2)} ms**)\n- **Concept Store**: ${emberMeta.stats.numPages.toLocaleString()} INT8 pages (${(emberMeta.stats.vectorBytes / 1024).toFixed(1)} KB · **${Math.round(emberMeta.stats.kvCompressionRatio).toLocaleString()}×** smaller than FP16 KV-cache)${ledgerPreview}${hitLines ? `\n- **Retrieved Archive Scenes**:\n${hitLines}` : ""}\n`;
+      const modeHeader = isToolMode
+        ? `Ember v4 On-Demand Tool Mode (${emberMeta.backendUsed} · ${calls.length} tool call${calls.length === 1 ? "" : "s"})`
+        : `Ember v4 Native Feed Active (${emberMeta.backendUsed})`;
+      const toolSummaryLine = isToolMode
+        ? calls.length > 0
+          ? `\n- **On-Demand Tool Calls**: ${calls.map((c) => `\`${c.name}\` (${c.summary})`).join(" · ")}`
+          : `\n- **On-Demand Decision**: Prompt self-contained — skipped memory lookup (**0 memory tokens injected**)`
+        : "";
+      emberSection = `\n#### ${modeHeader}\n- **Payload sent to model**: **${emberMeta.sentTokens.toLocaleString()} tok** out of **${emberMeta.fullTokens.toLocaleString()} tok** (**${emberMeta.savingsRatio.toFixed(1)}×** token reduction, saved **${emberMeta.savedTokens.toLocaleString()} tok** in **${emberMeta.queryMs.toFixed(2)} ms**)\n- **Concept Store**: ${emberMeta.stats.numPages.toLocaleString()} INT8 pages (${(emberMeta.stats.vectorBytes / 1024).toFixed(1)} KB · **${Math.round(emberMeta.stats.kvCompressionRatio).toLocaleString()}×** smaller than FP16 KV-cache)${toolSummaryLine}${ledgerPreview}${hitLines ? `\n- **Retrieved Archive Scenes**:\n${hitLines}` : ""}\n`;
     }
 
     return {
@@ -216,28 +226,78 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
     return cfg;
   }
 
+  function shouldSimulatorCallEmber(promptText, emberMeta) {
+    if (!emberMeta || emberMeta.deliveryMode !== "tool") return false;
+    if ((emberMeta.evictedTurnCount || 0) <= 0 && (emberMeta.stats?.numFacts || 0) <= 0) return false;
+    const p = String(promptText || "").toLowerCase();
+    return /\b(remember|earlier|before|previous|earlier turn|turn \d+|what did|who |name of|told you|discussed|fact|ledger|archive|history|earlier chat|recall|friend|earlier scene|first turn|last time)\b/.test(
+      p
+    );
+  }
+
   async function streamSimulator({ session, settings, signal, onUpdate, onEmberMeta }) {
     let emberMeta = null;
+    let pack = null;
     if (settings.emberEnabled && AIStudio.EmberMemory) {
-      const pack = await AIStudio.EmberMemory.buildCompressedContext({ session, settings, signal });
+      pack = await AIStudio.EmberMemory.buildCompressedContext({ session, settings, signal });
       emberMeta = pack.meta;
       if (typeof onEmberMeta === "function") onEmberMeta(emberMeta);
     }
 
     const lastUser = [...session.turns].reverse().find((t) => t.role === "user");
-    const reply = buildSimulatedReply(lastUser ? lastUser.content : "", session, settings, emberMeta);
+    const promptText = lastUser ? lastUser.content : "";
     const tc = buildThinkingConfig(settings);
+    const canThink = tc.includeThoughts && tc.thinkingBudget !== 0;
 
     let thoughtSoFar = "";
     let contentSoFar = "";
 
+    // In On-Demand Tool mode, demonstrate the thinking model deciding whether to invoke Ember!
+    let simToolTrace = "";
+    if (emberMeta && emberMeta.deliveryMode === "tool" && pack) {
+      if (shouldSimulatorCallEmber(promptText, emberMeta)) {
+        const res = await AIStudio.EmberMemory.executeToolCall({
+          name: "ember_search_memory",
+          args: { query: promptText.slice(0, 180), top_k: settings.emberTopK || 4 },
+          session,
+          settings,
+          firstHotTurnIdx: pack.firstHotTurnIdx,
+          signal,
+        });
+        emberMeta.toolCalls.push({
+          name: res.name,
+          args: res.args,
+          summary: res.summary,
+          queryMs: res.queryMs,
+        });
+        emberMeta.retrievedHits = res.hits || [];
+        emberMeta.retrievedCount = emberMeta.retrievedHits.length;
+        emberMeta.ledgerText = res.ledgerText || emberMeta.ledgerText;
+        emberMeta.queryMs = (emberMeta.queryMs || 0) + res.queryMs;
+        emberMeta.backendUsed = `On-Demand Tool · ${res.backendUsed}`;
+        const toolToks = Math.ceil(JSON.stringify(res.responsePayload || {}).length / 3.8);
+        emberMeta.memoryBlockTokens = (emberMeta.memoryBlockTokens || 0) + toolToks;
+        emberMeta.sentTokens = (emberMeta.sentTokens || 0) + toolToks;
+        emberMeta.savedTokens = Math.max(0, emberMeta.fullTokens - emberMeta.sentTokens);
+        emberMeta.savingsRatio =
+          emberMeta.sentTokens > 0 && emberMeta.fullTokens > emberMeta.sentTokens
+            ? emberMeta.fullTokens / emberMeta.sentTokens
+            : 1.0;
+        if (typeof onEmberMeta === "function") onEmberMeta(emberMeta);
+        simToolTrace = `\n⚡ [Ember On-Demand Tool] ember_search_memory(query="${promptText.slice(0, 80)}") → ${res.summary}\n`;
+      } else if ((emberMeta.evictedTurnCount || 0) > 0) {
+        simToolTrace = `\n⚡ [Ember On-Demand Mode] Self-contained prompt — skipped ember_search_memory (0 extra memory tokens injected).\n`;
+      }
+    }
+
+    const reply = buildSimulatedReply(promptText, session, settings, emberMeta);
+
     // Stream thinking trace first if includeThoughts is enabled and budget != 0
-    const canThink = tc.includeThoughts && tc.thinkingBudget !== 0;
     if (canThink && reply.thought) {
       const modeLabel = tc.thinkingLevel
         ? `thinkingLevel=${tc.thinkingLevel.toLowerCase()}`
         : `thinkingBudget=${tc.thinkingBudget === -1 ? "dynamic (-1)" : tc.thinkingBudget}`;
-      const fullThought = `[${settings.model} · ${modeLabel}]\n${reply.thought}`;
+      const fullThought = `[${settings.model} · ${modeLabel}]${simToolTrace}\n${reply.thought}`;
       const thoughtChunks = fullThought.match(/.{1,14}/gs) || [];
       for (let i = 0; i < thoughtChunks.length; i++) {
         await sleep(14, signal);
@@ -258,12 +318,13 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
   async function streamGeminiAPI({ session, settings, apiKey, signal, onUpdate, onEmberMeta }) {
     let contents = [];
     let systemText = (session.systemInstruction || "").trim();
+    let emberPack = null;
 
     if (settings.emberEnabled && AIStudio.EmberMemory) {
-      const pack = await AIStudio.EmberMemory.buildCompressedContext({ session, settings, signal });
-      contents = pack.contents;
-      systemText = pack.systemInstruction;
-      if (typeof onEmberMeta === "function") onEmberMeta(pack.meta);
+      emberPack = await AIStudio.EmberMemory.buildCompressedContext({ session, settings, signal });
+      contents = emberPack.contents;
+      systemText = emberPack.systemInstruction;
+      if (typeof onEmberMeta === "function") onEmberMeta(emberPack.meta);
     } else {
       for (let i = 0; i < session.turns.length; i++) {
         const t = session.turns[i];
@@ -275,74 +336,240 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
       }
     }
 
-    const body = {
-      contents,
-      generationConfig: {
-        temperature: settings.temperature,
-        topP: settings.topP,
-        maxOutputTokens: settings.maxOutputTokens,
-        thinkingConfig: buildThinkingConfig(settings),
-      },
-    };
-
-    if (systemText) {
-      body.systemInstruction = {
-        parts: [{ text: systemText }],
-      };
-    }
-
-    if (settings.structuredOutput) {
-      body.generationConfig.responseMimeType = "application/json";
-    }
-
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       settings.model
     )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
 
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
+    const workingContents = contents.slice();
+    const emberTools = emberPack?.tools && emberPack.tools.length > 0 ? emberPack.tools : [];
+    const maxRounds = emberTools.length > 0 ? 5 : 1;
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => res.statusText);
-      throw new Error(`Gemini API ${res.status}: ${errText.slice(0, 220)}`);
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
     let contentSoFar = "";
     let thoughtSoFar = "";
+    const collectedToolEvidence = [];
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+    for (let round = 0; round < maxRounds; round++) {
+      const body = {
+        contents: workingContents,
+        generationConfig: {
+          temperature: settings.temperature,
+          topP: settings.topP,
+          maxOutputTokens: settings.maxOutputTokens,
+          thinkingConfig: buildThinkingConfig(settings),
+        },
+      };
 
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
+      if (systemText) {
+        body.systemInstruction = {
+          parts: [{ text: systemText }],
+        };
+      }
 
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith("data:")) continue;
-        const jsonStr = line.slice(5).trim();
-        if (!jsonStr || jsonStr === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const parts = parsed?.candidates?.[0]?.content?.parts || [];
-          for (const part of parts) {
-            if (part.thought && part.text) {
-              thoughtSoFar += part.text;
-            } else if (part.text) {
-              contentSoFar += part.text;
+      if (emberTools.length > 0) {
+        body.tools = [{ functionDeclarations: emberTools }];
+        if (round === maxRounds - 1) {
+          body.toolConfig = { functionCallingConfig: { mode: "NONE" } };
+        }
+      }
+
+      if (settings.structuredOutput && emberTools.length === 0) {
+        body.generationConfig.responseMimeType = "application/json";
+      }
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => res.statusText);
+        throw new Error(`Gemini API ${res.status}: ${errText.slice(0, 220)}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      const roundModelParts = [];
+      const roundFunctionCalls = [];
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr || jsonStr === "[DONE]") continue;
+          try {
+            const parsed = JSON.parse(jsonStr);
+            const parts = parsed?.candidates?.[0]?.content?.parts || [];
+            for (const part of parts) {
+              // Preserve exact raw parts (including thoughtSignature & functionCall) for Gemini Thinking tool turns!
+              if (part.functionCall) {
+                roundModelParts.push(part);
+                roundFunctionCalls.push(part.functionCall);
+              } else if (part.thought && part.text) {
+                thoughtSoFar += part.text;
+                if (part.thoughtSignature) roundModelParts.push(part);
+              } else if (part.thoughtSignature) {
+                roundModelParts.push(part);
+              } else if (part.text) {
+                contentSoFar += part.text;
+                roundModelParts.push(part);
+              }
+            }
+            onUpdate({ thought: thoughtSoFar, content: contentSoFar });
+          } catch {
+            // Ignore partial/malformed SSE chunk
+          }
+        }
+      }
+
+      // If no Ember function call was requested, generation is complete!
+      if (roundFunctionCalls.length === 0 || !emberPack || !AIStudio.EmberMemory) {
+        break;
+      }
+
+      // Execute each requested on-demand Ember v4 tool call locally in the browser
+      const fnResponseParts = [];
+      for (const fc of roundFunctionCalls) {
+        const fnName = fc.name;
+        const fnArgs = fc.args || {};
+        const argPreview = fnArgs.query
+          ? `query="${String(fnArgs.query).slice(0, 80)}"`
+          : Array.isArray(fnArgs.terms)
+          ? `terms=[${fnArgs.terms.slice(0, 4).join(", ")}]`
+          : fnArgs.turn_number
+          ? `turn=${fnArgs.turn_number}`
+          : "";
+        const execRes = await AIStudio.EmberMemory.executeToolCall({
+          name: fnName,
+          args: fnArgs,
+          session,
+          settings,
+          firstHotTurnIdx: emberPack.firstHotTurnIdx,
+          signal,
+        });
+
+        thoughtSoFar += `${thoughtSoFar && !thoughtSoFar.endsWith("\n") ? "\n" : ""}⚡ [Ember Tool] ${fnName}(${argPreview}) → ${execRes.summary}\n`;
+        onUpdate({ thought: thoughtSoFar, content: contentSoFar });
+
+        // Update Ember meta telemetry live
+        const meta = emberPack.meta;
+        meta.toolCalls = meta.toolCalls || [];
+        meta.toolCalls.push({
+          name: fnName,
+          args: fnArgs,
+          summary: execRes.summary,
+          queryMs: execRes.queryMs,
+        });
+        if (execRes.hits && execRes.hits.length > 0) {
+          const seenPages = new Set((meta.retrievedHits || []).map((h) => h.pageId ?? `${h.turnIndex}:${h.text.slice(0, 32)}`));
+          for (const h of execRes.hits) {
+            const key = h.pageId ?? `${h.turnIndex}:${h.text.slice(0, 32)}`;
+            if (!seenPages.has(key)) {
+              seenPages.add(key);
+              meta.retrievedHits.push(h);
             }
           }
-          onUpdate({ thought: thoughtSoFar, content: contentSoFar });
-        } catch {
-          // Ignore partial/malformed SSE chunk
+          meta.retrievedCount = meta.retrievedHits.length;
+        }
+        if (execRes.ledgerText && !meta.ledgerText) {
+          meta.ledgerText = execRes.ledgerText;
+          meta.ledgerTokens = Math.ceil(execRes.ledgerText.length / 3.8);
+        }
+        meta.queryMs = (meta.queryMs || 0) + (execRes.queryMs || 0);
+        if (execRes.backendUsed && fnName === "ember_search_memory") {
+          meta.backendUsed = `On-Demand Tool · ${execRes.backendUsed}`;
+        }
+        const respTokens = Math.ceil(JSON.stringify(execRes.responsePayload || {}).length / 3.8);
+        meta.memoryBlockTokens = (meta.memoryBlockTokens || 0) + respTokens;
+        meta.sentTokens = (meta.sentTokens || 0) + respTokens;
+        meta.savedTokens = Math.max(0, meta.fullTokens - meta.sentTokens);
+        meta.savingsRatio =
+          meta.sentTokens > 0 && meta.fullTokens > meta.sentTokens ? meta.fullTokens / meta.sentTokens : 1.0;
+        if (typeof onEmberMeta === "function") onEmberMeta(meta);
+
+        if (execRes.responsePayload) {
+          collectedToolEvidence.push(`[${fnName}]\n${JSON.stringify(execRes.responsePayload).slice(0, 6000)}`);
+        }
+        fnResponseParts.push({
+          functionResponse: {
+            name: fnName,
+            response: round === maxRounds - 2
+              ? { ...(execRes.responsePayload || {}), budget_notice: "Final tool round reached. Answer directly next." }
+              : execRes.responsePayload,
+          },
+        });
+      }
+
+      workingContents.push({ role: "model", parts: roundModelParts });
+      workingContents.push({ role: "user", parts: fnResponseParts });
+    }
+
+    // Bulletproof fallback: if Gemini still returned a functionCall on the final round with empty visible text,
+    // run one clean text-only synthesis call without tools so the user NEVER sees a blank reply!
+    if (!contentSoFar.trim() && collectedToolEvidence.length > 0 && emberTools.length > 0) {
+      const evText = collectedToolEvidence.join("\n\n").slice(0, 28000);
+      const fbContents = contents.slice();
+      const lastUser = fbContents[fbContents.length - 1];
+      if (lastUser && lastUser.role === "user" && Array.isArray(lastUser.parts)) {
+        fbContents[fbContents.length - 1] = {
+          role: "user",
+          parts: [
+            ...lastUser.parts,
+            { text: `\n\n[Ember v5 Retrieved Evidence]\n${evText}\n[End Evidence — Provide your complete response now.]` },
+          ],
+        };
+      }
+      const fbBody = {
+        contents: fbContents,
+        generationConfig: {
+          temperature: Number(settings.temperature),
+          topP: Number(settings.topP),
+          maxOutputTokens: Number(settings.maxOutputTokens),
+        },
+      };
+      if (effectiveSystemInstruction) {
+        fbBody.systemInstruction = { parts: [{ text: effectiveSystemInstruction }] };
+      }
+      const fbRes = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(fbBody),
+        signal,
+      });
+      if (fbRes.ok && fbRes.body) {
+        const reader = fbRes.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.startsWith("data:")) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr || jsonStr === "[DONE]") continue;
+            try {
+              const payload = JSON.parse(jsonStr);
+              const parts = payload?.candidates?.[0]?.content?.parts || [];
+              for (const part of parts) {
+                if (part.thought && part.text) thoughtSoFar += part.text;
+                else if (part.text) contentSoFar += part.text;
+              }
+              onUpdate({ thought: thoughtSoFar, content: contentSoFar });
+            } catch {}
+          }
         }
       }
     }

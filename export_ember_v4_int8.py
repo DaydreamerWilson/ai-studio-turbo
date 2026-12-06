@@ -7,6 +7,7 @@ FP32 vs INT8 cosine parity on real text.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import struct
@@ -14,8 +15,8 @@ import time
 from pathlib import Path
 import numpy as np
 
-SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\ember_v4_contrastive_d2560_g8.nemb2")
-OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\ember_v4_enc_int8.bin")
+DEFAULT_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\ember_v4_contrastive_d2560_g8.nemb2")
+DEFAULT_OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\ember_v4_enc_int8.bin")
 PARITY_JSON = Path(r"C:\Users\wilso\.gemini\antigravity-cli\brain\381a770c-598a-4303-8ee9-97b4125e1b3e\scratch\ember_v4_parity_ref.json")
 
 
@@ -156,6 +157,13 @@ def encode_tokens_np(tokens: list[int], cfg: dict, weights: dict, deq: bool = Fa
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Export Ember .nemb2 encoder to EMBV4Q81 per-row INT8 for WebGPU.")
+    ap.add_argument("--src", type=Path, default=DEFAULT_SRC, help="Input .nemb2 checkpoint")
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output INT8 .bin file")
+    args = ap.parse_args()
+    SRC = args.src
+    OUT = args.out
+
     t0 = time.perf_counter()
     with open(SRC, "rb") as f:
         magic = f.read(8)

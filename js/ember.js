@@ -550,7 +550,7 @@
       }
       this.dbPromise = new Promise((resolve) => {
         try {
-          const req = indexedDB.open("ember-v4-vec-cache", 1);
+          const req = indexedDB.open("ember-v5-vec-cache", 1);
           req.onupgradeneeded = () => {
             const db = req.result;
             if (!db.objectStoreNames.contains("vecs")) {
@@ -995,12 +995,15 @@
       return targetDim;
     }
 
-    // Targeted neural encoding of specific candidate page indices (non-blocking, persistent-cached, abortable!)
-    async encodeNeuralPages(pageIndices, useWebGPU = true, signal = null, onProgress = null) {
+    // Targeted neural encoding of specific candidate page indices (non-blocking, persistent-cached, time-budgeted!)
+    async encodeNeuralPages(pageIndices, useWebGPU = true, signal = null, onProgress = null, budgetOpts = null) {
       const neural = AIStudio.EmberNeural;
       if (!neural || !neural.loaded) return 0;
       const targetDim = this._ensureNeuralDenseSpace(neural);
       const dSem = targetDim - neural.cfg.meta_dims;
+      const maxMs = budgetOpts && budgetOpts.maxMs > 0 ? budgetOpts.maxMs : 0;
+      const maxNewPages = budgetOpts && budgetOpts.maxNewPages > 0 ? budgetOpts.maxNewPages : Infinity;
+      const tBudgetStart = performance.now();
 
       const missing = [];
       const seen = new Set();
@@ -1043,12 +1046,14 @@
       }
       if (todo.length === 0) return 0;
 
-      // Step 2: Neural-encode ONLY genuinely never-seen texts (deduping identical pages within batch!)
+      // Step 2: Neural-encode ONLY genuinely never-seen texts (deduped + time-budgeted so mobile never freezes!)
       const semPad = new Float32Array(targetDim);
       let encoded = 0;
 
       for (let i = 0; i < todo.length; i++) {
         if (signal?.aborted) break;
+        if (encoded >= maxNewPages) break;
+        if (maxMs > 0 && encoded > 0 && performance.now() - tBudgetStart >= maxMs) break;
         const pg = todo[i];
         const memHit = emberVecCache.getMem(pg.textHash, targetDim);
         if (memHit) {
@@ -1071,6 +1076,74 @@
         }
       }
       return encoded;
+    }
+
+    /**
+     * Hierarchical Episode / Theme Nodes (Ember-2 thematic clustering every ~8 turns).
+     * Bridges distant abstract queries ("our earlier architecture debate") to concrete turns!
+     */
+    buildEpisodes(excludeMinTurn = Infinity, turnsPerEpisode = 8) {
+      const episodes = [];
+      const maxTurn = Math.min(this.indexedTurnCount, excludeMinTurn);
+      if (maxTurn <= 0 || this.pages.length === 0) return episodes;
+
+      for (let startT = 0; startT < maxTurn; startT += turnsPerEpisode) {
+        const endT = Math.min(maxTurn - 1, startT + turnsPerEpisode - 1);
+        const memberPages = [];
+        const termFreq = new Map();
+        for (let i = 0; i < this.pages.length; i++) {
+          const pg = this.pages[i];
+          if (pg.turnIndex < startT || pg.turnIndex > endT) continue;
+          memberPages.push(pg);
+          const terms = pg.terms || extractLexicalTerms(pg.text);
+          for (let k = 0; k < Math.min(20, terms.length); k++) {
+            const tm = terms[k];
+            if (tm.length >= 3) termFreq.set(tm, (termFreq.get(tm) || 0) + 1);
+          }
+        }
+        if (memberPages.length === 0) continue;
+
+        const topThemes = Array.from(termFreq.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8)
+          .map(([t]) => t);
+
+        // Compute normalized dense centroid if pages have denseQ, else local centroid
+        let denseCentroid = null;
+        let denseCount = 0;
+        if (this.denseDim > 0) {
+          const acc = new Float32Array(this.denseDim);
+          for (const pg of memberPages) {
+            if (pg.denseQ && pg.denseQ.length === this.denseDim) {
+              const sc = pg.denseScale;
+              for (let d = 0; d < this.denseDim; d++) acc[d] += pg.denseQ[d] * sc;
+              denseCount++;
+            }
+          }
+          if (denseCount > 0) {
+            let n2 = 0;
+            for (let d = 0; d < this.denseDim; d++) n2 += acc[d] * acc[d];
+            const inv = 1 / Math.sqrt(Math.max(1e-12, n2));
+            for (let d = 0; d < this.denseDim; d++) acc[d] *= inv;
+            denseCentroid = acc;
+          }
+        }
+
+        const firstUserPg = memberPages.find((p) => p.role === "user") || memberPages[0];
+        const preview = String(firstUserPg.text || "").replace(/\s+/g, " ").slice(0, 140);
+        episodes.push({
+          episodeId: episodes.length + 1,
+          startTurn: startT,
+          endTurn: endT,
+          turnRange: `${startT + 1}-${endT + 1}`,
+          pageIds: memberPages.map((p) => p.id),
+          themes: topThemes,
+          preview,
+          denseCentroid,
+          denseCoverage: denseCount / memberPages.length,
+        });
+      }
+      return episodes;
     }
 
     // Neural Ember v4 INT8 WebGPU/CPU embeddings (bounded, non-blocking, targeted!)
@@ -1404,6 +1477,24 @@
         }
       }
 
+      // Hierarchical Ember-2 Episode centroid boost: helps abstract distant queries lift whole thematic episodes!
+      if (denseQueryVec && this.neuralEncodedCount > 0) {
+        const excludeMinTurn = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
+        const episodes = this.buildEpisodes(excludeMinTurn, 8);
+        for (let e = 0; e < episodes.length; e++) {
+          const ep = episodes[e];
+          if (!ep.denseCentroid || ep.denseCentroid.length !== denseQueryVec.length) continue;
+          let epDot = 0;
+          for (let d = 0; d < denseQueryVec.length; d++) epDot += denseQueryVec[d] * ep.denseCentroid[d];
+          if (epDot > 0.12) {
+            const boost = 0.22 * epDot;
+            for (let k = 0; k < ep.pageIds.length; k++) {
+              semScores[ep.pageIds[k]] += boost;
+            }
+          }
+        }
+      }
+
       return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, computeDevice);
     }
 
@@ -1617,10 +1708,551 @@
     /**
      * Builds the Ember v4 compressed API payload:
      *   [Original System Instruction]
-     * + [Tier-2A Canonical Origin Anchors]
-     * + [Tier-2B Query-Ranked Dynamic Fact Ledger]
-     * + [Tier-2C Top-K Hybrid Retrieved +-N Scene Windows]
-     * + [Tier-1 Hot Sliding Window (last hotTurns verbatim turns)]
+    /**
+     * Determines whether thinking is active for the current model + settings.
+     */
+    isThinkingActive(settings) {
+      const model = String(settings?.model || "");
+      // Explicitly non-thinking legacy / standard models
+      if (/gemini-(1\.0|1\.5|2\.0)\b/i.test(model) || /gemma-(2|3)\b/i.test(model)) {
+        return false;
+      }
+      if (/gemini-2\.5/i.test(model)) {
+        if (settings?.setThinkingBudget && Number(settings.thinkingBudget || 0) === 0) {
+          return false;
+        }
+        return true;
+      }
+      const lvl = String(settings?.thinkingLevel || "high").toLowerCase();
+      return lvl !== "off" && lvl !== "none";
+    }
+
+    /**
+     * Resolves effective Ember delivery mode:
+     *   - "tool": On-demand agentic function calls (default for Thinking models)
+     *   - "native": Classic auto-fed compressed memory block (default for Non-Thinking models)
+     */
+    resolveDeliveryMode(settings) {
+      const pref = String(settings?.emberDelivery || "auto").toLowerCase();
+      if (pref === "tool" || pref === "native") return pref;
+      return this.isThinkingActive(settings) ? "tool" : "native";
+    }
+
+    /**
+     * Mobile device detection for responsive time budgets (prevents 4s mobile send stalls).
+     */
+    isMobileDevice() {
+      try {
+        return /Android|iPhone|iPad|iPod|Mobile/i.test((global.navigator && global.navigator.userAgent) || "");
+      } catch {
+        return false;
+      }
+    }
+
+    /**
+     * Background idle neural indexer: quietly pre-encodes ALL pages (NO lexical gate!) into IndexedDB
+     * while the user reads or types, so distant zero-word-overlap semantic search scans 100% of history
+     * in <2 ms with zero send-time delay on both desktop and mobile!
+     */
+    scheduleBackgroundNeuralIndex(session, settings, onProgress = null) {
+      if (!session || !settings?.emberEnabled) return;
+      if ((settings.emberMode || "ember-v4-webgpu") !== "ember-v4-webgpu") return;
+      const neural = AIStudio.EmberNeural;
+      if (!neural || !neural.loaded) return;
+
+      const idx = this.getIndex(session);
+      if (idx.pages.length === 0) return;
+      if (this._bgIndexRunning && this._bgIndexSessionId === session.id) return;
+
+      this._bgIndexRunning = true;
+      this._bgIndexSessionId = session.id;
+      const useGpu = settings.emberWebGPU !== false;
+      const isMobile = this.isMobileDevice();
+
+      const step = async () => {
+        try {
+          if (!this._bgIndexRunning || this._bgIndexSessionId !== session.id) return;
+          if (!AIStudio.EmberNeural || !AIStudio.EmberNeural.loaded) {
+            this._bgIndexRunning = false;
+            return;
+          }
+          // Find next batch of unencoded pages (oldest first so evicted history is always 100% covered!)
+          const pending = [];
+          const batchCap = isMobile ? 2 : 6;
+          for (let i = 0; i < idx.pages.length && pending.length < batchCap; i++) {
+            if (!idx.pages[i].denseQ) pending.push(i);
+          }
+          if (pending.length === 0) {
+            this._bgIndexRunning = false;
+            if (onProgress) onProgress({ done: idx.pages.length, total: idx.pages.length, idleComplete: true });
+            return;
+          }
+          await idx.encodeNeuralPages(pending, useGpu, null, null, {
+            maxMs: isMobile ? 220 : 400,
+            maxNewPages: batchCap,
+          });
+          if (onProgress) {
+            onProgress({ done: idx.neuralEncodedCount, total: idx.pages.length, idleComplete: false });
+          }
+          const delayMs = isMobile ? 80 : 30;
+          setTimeout(step, delayMs);
+        } catch {
+          this._bgIndexRunning = false;
+        }
+      };
+
+      setTimeout(step, isMobile ? 120 : 40);
+    }
+
+    /**
+     * Gemini API functionDeclarations for On-Demand Ember Memory recall.
+     */
+    getToolDeclarations() {
+      return [
+        {
+          name: "ember_search_memory",
+          description:
+            "Search archived (evicted) earlier conversation turns using Ember v4 Neural INT8 + Episode centroids + hybrid semantic/lexical retrieval. For distant or conceptual recall, pass 2-4 varied synonym/concept queries in `queries` (or a brief hypothetical answer snippet) for Reciprocal Rank Fusion!",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              query: {
+                type: "STRING",
+                description:
+                  "Primary search query describing the topic, entity, quote, or concept to recall from archived history.",
+              },
+              queries: {
+                type: "ARRAY",
+                items: { type: "STRING" },
+                description:
+                  "Optional 2-4 expanded synonym / conceptual / hypothetical-answer queries fused via Reciprocal Rank Fusion (great for distant semantic matches with zero shared words).",
+              },
+              top_k: {
+                type: "INTEGER",
+                description: "Number of archived scenes to return (1 to 8, default 4).",
+              },
+              expand_neighbors: {
+                type: "INTEGER",
+                description: "Adjacent pages to include around each match (0 to 4, default 2).",
+              },
+            },
+            required: ["query"],
+          },
+        },
+        {
+          name: "ember_scan_all_mentions",
+          description:
+            "Exhaustively scan EVERY archived turn across the full conversation for compact 1-line snippets matching any keyword/synonym in `terms`. Ideal for counting ('how many'), listing ('which all'), or checking every mention of a person, item, or decision across long histories without missing scattered mentions.",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              terms: {
+                type: "ARRAY",
+                items: { type: "STRING" },
+                description: "2 to 10 root keywords or synonyms to scan across every archived turn.",
+              },
+              max_snippets: {
+                type: "INTEGER",
+                description: "Maximum compact 1-line snippets to return (default 28, max 40).",
+              },
+            },
+            required: ["terms"],
+          },
+        },
+        {
+          name: "ember_list_episodes",
+          description:
+            "List high-level thematic Episodes (8-turn chapters with top themes and turn ranges) across the archived conversation. Ideal first step when the user asks a vague or thematic question about an earlier discussion.",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              max_episodes: {
+                type: "INTEGER",
+                description: "Maximum number of episodes to list (default 20).",
+              },
+            },
+          },
+        },
+        {
+          name: "ember_get_fact_ledger",
+          description:
+            "Query the Ember v4 Canonical World-State Fact Ledger for authoritative tracked entities, names, numbers, rules, and user-pinned facts across the full conversation.",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              query: {
+                type: "STRING",
+                description: "Optional topic or entity filter to rank the most relevant facts first.",
+              },
+              category: {
+                type: "STRING",
+                description: "Optional category filter (e.g. character, location, item, number, rule, decision, pinned).",
+              },
+            },
+          },
+        },
+        {
+          name: "ember_read_turn_window",
+          description:
+            "Read exact verbatim archived turns surrounding a specific 1-based turn_number (useful to zoom in after ember_search_memory or ember_list_episodes finds a relevant turn).",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              turn_number: {
+                type: "INTEGER",
+                description: "1-based turn number from earlier in the conversation.",
+              },
+              radius: {
+                type: "INTEGER",
+                description: "Number of neighboring turns before and after to include (0 to 3, default 1).",
+              },
+            },
+            required: ["turn_number"],
+          },
+        },
+      ];
+    }
+
+    /**
+     * Executes an on-demand Ember v4 tool call locally in the browser (or local CUDA bridge).
+     */
+    async executeToolCall({ name, args = {}, session, settings, firstHotTurnIdx = null, signal = null }) {
+      const t0 = performance.now();
+      const idx = this.getIndex(session);
+      const turns = (session.turns || []).filter((t) => !t.streaming && (t.content || "").trim().length > 0);
+      const excludeMinTurn = firstHotTurnIdx !== null ? firstHotTurnIdx : turns.length;
+      const mode = settings.emberMode || "ember-v4-webgpu";
+      const useGpu = settings.emberWebGPU !== false;
+
+      if (name === "ember_get_fact_ledger") {
+        const q = String(args.query || "").trim();
+        const cat = String(args.category || "").trim().toLowerCase();
+        let ledgerText = idx.formatFactLedger(3200, q);
+        if (cat && ledgerText) {
+          const filtered = ledgerText
+            .split("\n")
+            .filter((ln) => ln.toLowerCase().includes(cat) || ln.startsWith("["))
+            .join("\n");
+          if (filtered.trim()) ledgerText = filtered;
+        }
+        const queryMs = performance.now() - t0;
+        return {
+          name,
+          args,
+          queryMs,
+          backendUsed: "Ember v4 Fact Ledger",
+          hits: [],
+          ledgerText: ledgerText || "",
+          summary: `${idx.getStats().numFacts} tracked facts (${queryMs.toFixed(1)} ms)`,
+          responsePayload: {
+            trackedFactsCount: idx.getStats().numFacts,
+            ledger: ledgerText || "(No tracked facts recorded yet.)",
+          },
+        };
+      }
+
+      if (name === "ember_scan_all_mentions") {
+        const rawTerms = Array.isArray(args.terms) ? args.terms : args.terms ? [String(args.terms)] : [];
+        const stemTerms = [];
+        for (const rt of rawTerms.slice(0, 14)) {
+          const t = String(rt || "").trim().toLowerCase();
+          if (t.length < 2) continue;
+          if (!stemTerms.includes(t)) stemTerms.push(t);
+          if (t.length > 5 && t.endsWith("ing")) stemTerms.push(t.slice(0, -3));
+          else if (t.length > 4 && t.endsWith("ed")) stemTerms.push(t.slice(0, -2));
+          else if (t.length > 4 && t.endsWith("s") && !t.endsWith("ss")) stemTerms.push(t.slice(0, -1));
+        }
+        const uniqTerms = [...new Set(stemTerms)];
+        const maxSnip = Math.max(6, Math.min(40, Number(args.max_snippets || 28)));
+        const byEp = new Map();
+        const scanEnd = Math.min(turns.length, excludeMinTurn);
+        for (let i = 0; i < scanEnd; i++) {
+          const t = turns[i];
+          const text = String(t.content || "");
+          const low = text.toLowerCase();
+          let hitCount = 0;
+          let firstPos = -1;
+          for (const st of uniqTerms) {
+            const p = low.indexOf(st);
+            if (p !== -1) {
+              hitCount++;
+              if (firstPos === -1 || p < firstPos) firstPos = p;
+            }
+          }
+          if (hitCount > 0) {
+            const start = Math.max(0, firstPos - 55);
+            const end = Math.min(text.length, start + 175);
+            const snip = `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
+            const epKey = Math.floor(i / 8);
+            if (!byEp.has(epKey)) byEp.set(epKey, []);
+            byEp.get(epKey).push({ hitCount, turn: i + 1, role: t.role, snippet: snip });
+          }
+        }
+        const epKeys = [...byEp.keys()].sort((a, b) => a - b);
+        for (const k of epKeys) byEp.get(k).sort((a, b) => b.hitCount - a.hitCount || a.turn - b.turn);
+        const selected = [];
+        for (let r = 0; selected.length < maxSnip; r++) {
+          let added = false;
+          for (const k of epKeys) {
+            const bucket = byEp.get(k);
+            if (r < bucket.length) {
+              selected.push(bucket[r]);
+              added = true;
+              if (selected.length >= maxSnip) break;
+            }
+          }
+          if (!added) break;
+        }
+        selected.sort((a, b) => a.turn - b.turn);
+        const queryMs = performance.now() - t0;
+        return {
+          name,
+          args,
+          queryMs,
+          backendUsed: "Ember v5 Exhaustive Scan",
+          hits: [],
+          ledgerText: "",
+          summary: `${selected.length} mention(s) across ${epKeys.length} episode(s) (${queryMs.toFixed(1)} ms)`,
+          responsePayload: {
+            scannedTurns: scanEnd,
+            matchingEpisodes: epKeys.length,
+            snippets: selected.map((s) => ({ turn: s.turn, role: s.role, snippet: s.snippet })),
+          },
+        };
+      }
+
+      if (name === "ember_list_episodes") {
+        const maxEps = Math.max(1, Math.min(60, Number(args.max_episodes || 20)));
+        const eps = idx.buildEpisodes(excludeMinTurn, 8).slice(-maxEps);
+        const queryMs = performance.now() - t0;
+        return {
+          name,
+          args,
+          queryMs,
+          backendUsed: "Ember v4 Episode Map",
+          hits: [],
+          ledgerText: "",
+          summary: `${eps.length} archived episode(s) (${queryMs.toFixed(1)} ms)`,
+          responsePayload: {
+            archivedTurns: excludeMinTurn,
+            episodes: eps.map((e) => ({
+              episode: e.episodeId,
+              turns: e.turnRange,
+              themes: e.themes,
+              preview: e.preview,
+            })),
+          },
+        };
+      }
+
+      if (name === "ember_read_turn_window") {
+        const turnNum = Math.max(1, Math.min(turns.length, Number(args.turn_number || 1)));
+        const radius = Math.max(0, Math.min(3, Number(args.radius ?? 1)));
+        const startI = Math.max(0, turnNum - 1 - radius);
+        const endI = Math.min(turns.length - 1, turnNum - 1 + radius);
+        const excerptTurns = [];
+        for (let i = startI; i <= endI; i++) {
+          const t = turns[i];
+          const text = t.content.length > 2200 ? t.content.slice(0, 2200) + "…" : t.content;
+          excerptTurns.push({
+            turn_number: i + 1,
+            role: t.role,
+            text,
+          });
+        }
+        const queryMs = performance.now() - t0;
+        return {
+          name,
+          args,
+          queryMs,
+          backendUsed: "Ember v4 Verbatim Window",
+          hits: [],
+          ledgerText: "",
+          summary: `Turns ${startI + 1}–${endI + 1} verbatim (${queryMs.toFixed(1)} ms)`,
+          responsePayload: {
+            range: `${startI + 1}-${endI + 1}`,
+            totalTurns: turns.length,
+            turns: excerptTurns,
+          },
+        };
+      }
+
+      // Default: ember_search_memory (supports single `query` OR multi-query/HyDE `queries[]` with RRF!)
+      const rawQueries = [];
+      if (Array.isArray(args.queries)) {
+        for (const q of args.queries) {
+          const s = String(q || "").trim();
+          if (s && !rawQueries.includes(s)) rawQueries.push(s);
+        }
+      }
+      const primaryQ = String(args.query || "").trim();
+      if (primaryQ && !rawQueries.includes(primaryQ)) rawQueries.unshift(primaryQ);
+      const queryList = rawQueries.slice(0, 4);
+      const queryText = queryList[0] || "";
+      const topK = Math.max(1, Math.min(8, Number(args.top_k || settings.emberTopK || 4)));
+      const expandN = Math.max(0, Math.min(4, Number(args.expand_neighbors ?? settings.emberExpandNeighbors ?? 2)));
+      const isMobile = this.isMobileDevice();
+
+      let backendUsed = "Hybrid Local INT8";
+      let hits = [];
+      let ledgerText = "";
+      const denseQueryVecs = [];
+
+      if (mode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
+        try {
+          if (!AIStudio.EmberNeural.loaded && !AIStudio.EmberNeural.lastError) {
+            await AIStudio.EmberNeural.load();
+          }
+          if (AIStudio.EmberNeural.loaded) {
+            // Hydrate IndexedDB cache for ALL archived pages first (0 neural passes), then time-budget JIT encode
+            // ONLY a small slice so mobile stays <350 ms while background indexer covers the rest with NO lexical gate!
+            const allArchived = [];
+            for (let pi = 0; pi < idx.pages.length; pi++) {
+              if (idx.pages[pi].turnIndex < excludeMinTurn && !idx.pages[pi].denseQ) allArchived.push(pi);
+            }
+            if (allArchived.length > 0) {
+              // Prioritize top lexical candidates first in the tiny JIT slice, then background-encode the entire rest!
+              const cands = idx.getTopCandidatePageIds(queryText, isMobile ? 4 : 8, excludeMinTurn);
+              const jitIds = [...new Set([...cands, ...allArchived.slice(0, 8)])];
+              await idx.encodeNeuralPages(jitIds, useGpu, signal, null, {
+                maxMs: isMobile ? 320 : 600,
+                maxNewPages: isMobile ? 2 : 6,
+              });
+              this.scheduleBackgroundNeuralIndex(session, settings);
+            }
+            if (idx.neuralEncodedCount > 0) {
+              for (const q of queryList) {
+                if (signal?.aborted) break;
+                const v = await idx.encodeNeuralQuery(q, useGpu);
+                denseQueryVecs.push(v);
+              }
+            }
+            if (denseQueryVecs.length > 0 && denseQueryVecs[0]) {
+              const nst = AIStudio.EmberNeural.getStatus();
+              backendUsed = nst.gpuReady && useGpu
+                ? `Ember v4 Neural INT8 (${nst.adapterName || "WebGPU"})`
+                : "Ember v4 Neural INT8 (CPU)";
+            }
+          }
+        } catch {
+          backendUsed = "Hybrid Local INT8 (Neural unavailable)";
+        }
+      } else if (mode === "local-cuda") {
+        try {
+          const bridgeRes = await this.queryLocalCudaBridge(
+            settings.emberCudaUrl,
+            session,
+            queryList.join(" | "),
+            topK,
+            expandN,
+            signal
+          );
+          if (bridgeRes && Array.isArray(bridgeRes.hits)) {
+            hits = bridgeRes.hits;
+            ledgerText = bridgeRes.ledger || "";
+            backendUsed = bridgeRes.device || "Local CUDA Ember v4";
+          }
+        } catch {
+          backendUsed = "Hybrid Local INT8 (CUDA offline)";
+        }
+      } else if (mode === "gemini" && (settings.apiKey || "").trim()) {
+        try {
+          await idx.ensureGeminiDenseEmbeddings(settings.apiKey.trim(), 32, signal);
+          for (const q of queryList) {
+            denseQueryVecs.push(await idx.embedGeminiQuery(q, settings.apiKey.trim(), signal));
+          }
+          if (denseQueryVecs[0]) backendUsed = "Gemini Dense INT8 + Hybrid";
+        } catch {
+          backendUsed = "Hybrid Local INT8 (Embed fallback)";
+        }
+      }
+
+      let queryMs = 0;
+      if (hits.length === 0) {
+        if (queryList.length <= 1) {
+          const qr = await idx.queryAsync(queryText, {
+            topK,
+            excludeMinTurn,
+            expandNeighbors: expandN,
+            denseQueryVec: denseQueryVecs[0] || null,
+            useWebGPU: useGpu,
+          });
+          hits = qr.hits || [];
+          queryMs = qr.queryMs || 0;
+          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v4 Neural")) {
+            backendUsed = `${backendUsed} · ${qr.computeDevice}`;
+          }
+        } else {
+          // Multi-Query / HyDE Reciprocal Rank Fusion (RRF): rank by score per query before fusing!
+          const rrfMap = new Map();
+          for (let qi = 0; qi < queryList.length; qi++) {
+            const qr = await idx.queryAsync(queryList[qi], {
+              topK: Math.max(topK, 5),
+              excludeMinTurn,
+              expandNeighbors: expandN,
+              denseQueryVec: denseQueryVecs[qi] || null,
+              useWebGPU: useGpu,
+            });
+            queryMs += qr.queryMs || 0;
+            const qHits = (qr.hits || []).slice().sort((a, b) => (b.score || 0) - (a.score || 0));
+            for (let r = 0; r < qHits.length; r++) {
+              const h = qHits[r];
+              const key = h.text ? h.text.slice(0, 96) : (h.pageId !== undefined ? `p:${h.pageId}` : `t:${h.turnIndex}`);
+              const rrfAdd = 1.0 / (25 + r + 1);
+              const existing = rrfMap.get(key);
+              if (existing) {
+                existing.rrfScore += rrfAdd;
+                if ((h.score || 0) > (existing.hit.score || 0)) existing.hit = h;
+              } else {
+                rrfMap.set(key, { hit: h, rrfScore: rrfAdd });
+              }
+            }
+          }
+          hits = Array.from(rrfMap.values())
+            .sort((a, b) => (b.rrfScore * 12 + (b.hit.score || 0) * 0.5) - (a.rrfScore * 12 + (a.hit.score || 0) * 0.5))
+            .slice(0, topK)
+            .map((x) => ({ ...x.hit, score: Number(((x.hit.score || 0) + x.rrfScore * 8).toFixed(3)) }));
+          backendUsed = `${backendUsed} · ${queryList.length}q-RRF`;
+        }
+      }
+      if (!ledgerText) {
+        ledgerText = idx.formatFactLedger(1000, queryList.join(" "));
+      }
+      const totalMs = Math.max(queryMs, performance.now() - t0);
+
+      const formattedHits = hits.map((h, i) => ({
+        rank: i + 1,
+        turn_number: h.turnIndex + 1,
+        role: h.role,
+        score: Number((h.score || 0).toFixed(3)),
+        text: h.text.length > 1400 ? h.text.slice(0, 1400) + "…" : h.text,
+      }));
+
+      return {
+        name: "ember_search_memory",
+        args: { query: queryText, queries: queryList.length > 1 ? queryList : undefined, top_k: topK, expand_neighbors: expandN },
+        queryMs: totalMs,
+        backendUsed,
+        hits,
+        ledgerText,
+        summary: `${hits.length} scene hit(s) in ${totalMs.toFixed(1)} ms (${backendUsed})`,
+        responsePayload: {
+          query: queryText,
+          queriesUsed: queryList,
+          backend: backendUsed,
+          archivedTurnsSearched: excludeMinTurn,
+          neuralCoveragePct: Math.round((idx.neuralEncodedCount / Math.max(1, idx.pages.length)) * 100),
+          hits: formattedHits,
+          relatedFacts: ledgerText || undefined,
+        },
+      };
+    }
+
+    /**
+     * Builds the compressed context payload for Gemini API or Simulator:
+     *   - Native mode (non-thinking or forced native): auto-injects Ledger + Origin Anchors + Top-K Retrieved Scenes
+     *   - On-Demand Tool mode (thinking models or forced tool): sends ONLY Hot Window + compact Ember Tool Manifest
+     *     so the thinking model decides on demand when to call ember_search_memory / ember_get_fact_ledger / ember_read_turn_window!
      */
     async buildCompressedContext({ session, settings, queryOverride = null, signal = null, previewOnly = false }) {
       const tStart = performance.now();
@@ -1636,6 +2268,7 @@
       const topK = Math.max(1, Number(settings.emberTopK || 4));
       const expandN = Math.max(0, Number(settings.emberExpandNeighbors ?? 2));
       const mode = settings.emberMode || "ember-v4-webgpu";
+      const deliveryMode = this.resolveDeliveryMode(settings);
 
       // Hot window = last `hotTurnsCount` turns (capped to ~60% of active budget so huge single turns don't blow budget)
       const hotStartIdx = Math.max(0, turns.length - hotTurnsCount);
@@ -1665,8 +2298,88 @@
 
       const firstHotTurnIdx = hotTurns.length > 0 ? hotTurns[0]._origIndex : turns.length;
       const hasEvictedHistory = firstHotTurnIdx > 0;
+      const stats = idx.getStats();
 
-      // Optional dense embedding or local CUDA Ember v4 query
+      // ---- ON-DEMAND TOOL MODE (Thinking models): zero passive feed, model queries Ember when needed! ----
+      if (deliveryMode === "tool") {
+        const toolsActive = hasEvictedHistory || stats.numFacts > 0;
+        const tools = toolsActive ? this.getToolDeclarations() : [];
+        const emberManifest = toolsActive
+          ? [
+              `[EMBER v4 ON-DEMAND MEMORY TOOLS ACTIVE]`,
+              `Earlier conversation turns 1–${firstHotTurnIdx} (${stats.numPages.toLocaleString()} INT8 concept pages, ${stats.numFacts} tracked facts) are archived in Ember v4 instead of pre-loaded into your prompt.`,
+              `Use your Ember tools ONLY when needed:`,
+              `- Call \`ember_search_memory(query, queries?)\` whenever the user references earlier discussions, names, numbers, quotes, code, or decisions not visible in the recent hot turns below. For distant/vague topics, pass 2–4 conceptual/synonym queries in \`queries\` for Reciprocal Rank Fusion.`,
+              `- Call \`ember_list_episodes()\` to scan high-level 8-turn thematic chapters across the archived conversation.`,
+              `- Call \`ember_get_fact_ledger(query?)\` to verify authoritative tracked entities, rules, or user-pinned facts.`,
+              `- Call \`ember_read_turn_window(turn_number, radius)\` to inspect exact verbatim turns around a hit.`,
+              `For self-contained questions answerable from the recent turns below, skip memory tools and answer directly.`,
+            ].join("\n")
+          : "";
+        if (!previewOnly && hasEvictedHistory) {
+          this.scheduleBackgroundNeuralIndex(session, settings);
+        }
+
+        const baseSys = (session.systemInstruction || "").trim();
+        const combinedSystemInstruction = baseSys && emberManifest
+          ? `${baseSys}\n\n${emberManifest}`
+          : (emberManifest || baseSys);
+        const contents = hotTurns.map(({ role, parts }) => ({ role, parts }));
+        const memoryBlockTokens = estimateTokens(emberManifest);
+        const sentTokens = estimateTokens(combinedSystemInstruction) + hotTokens;
+        const savedTokens = Math.max(0, fullTokens - sentTokens);
+        const savingsRatio = sentTokens > 0 && fullTokens > sentTokens ? fullTokens / sentTokens : 1.0;
+
+        let backendLabel = "On-Demand Tool";
+        if (mode === "ember-v4-webgpu") {
+          const nst = AIStudio.EmberNeural?.getStatus?.();
+          backendLabel = nst?.loaded
+            ? `On-Demand Tool · Ember v4 INT8 (${nst.gpuReady && settings.emberWebGPU !== false ? "WebGPU" : "CPU"})`
+            : "On-Demand Tool · Ember v4 INT8";
+        } else if (mode === "local-cuda") {
+          backendLabel = "On-Demand Tool · Local CUDA";
+        } else if (mode === "gemini") {
+          backendLabel = "On-Demand Tool · Gemini Dense";
+        } else {
+          backendLabel = "On-Demand Tool · Hybrid INT8";
+        }
+
+        const meta = {
+          enabled: true,
+          deliveryMode: "tool",
+          compressed: hasEvictedHistory && savedTokens > 0,
+          backendUsed: backendLabel,
+          fullTokens,
+          sentTokens,
+          savedTokens,
+          savingsRatio,
+          hotTokens,
+          hotTurnCount: hotTurns.length,
+          evictedTurnCount: firstHotTurnIdx,
+          memoryBlockTokens,
+          ledgerTokens: 0,
+          retrievedCount: 0,
+          originAnchorCount: 0,
+          queryMs: performance.now() - tStart,
+          totalMs: performance.now() - tStart,
+          ledgerText: "",
+          retrievedHits: [],
+          originAnchors: [],
+          toolCalls: [],
+          stats,
+        };
+        idx.lastQueryMeta = meta;
+
+        return {
+          contents,
+          systemInstruction: combinedSystemInstruction,
+          tools,
+          firstHotTurnIdx,
+          meta,
+        };
+      }
+
+      // ---- NATIVE FEED MODE (Non-thinking models or forced Native): auto-inject compressed memory ----
       let backendUsed = "Hybrid Local INT8";
       let cudaHits = null;
       let cudaLedger = "";
@@ -1675,14 +2388,19 @@
       if (hasEvictedHistory && mode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
         try {
           const useGpu = settings.emberWebGPU !== false;
+          const isMobile = this.isMobileDevice();
           if (!previewOnly && !AIStudio.EmberNeural.loaded && !AIStudio.EmberNeural.lastError) {
             await AIStudio.EmberNeural.load();
           }
           if (AIStudio.EmberNeural.loaded) {
             if (!previewOnly) {
-              // Fast two-stage: only neural-encode top candidate pages missing denseQ (zero lag!)
-              const cands = idx.getTopCandidatePageIds(queryText, Math.max(16, topK * 4), firstHotTurnIdx);
-              await idx.encodeNeuralPages(cands, useGpu, signal);
+              // Time-budgeted JIT slice (<320ms mobile / <600ms desktop) + background full-index pre-encoding (zero lexical gate!)
+              const cands = idx.getTopCandidatePageIds(queryText, isMobile ? 4 : 8, firstHotTurnIdx);
+              await idx.encodeNeuralPages(cands, useGpu, signal, null, {
+                maxMs: isMobile ? 320 : 600,
+                maxNewPages: isMobile ? 2 : 6,
+              });
+              this.scheduleBackgroundNeuralIndex(session, settings);
             }
             if (idx.neuralEncodedCount > 0) {
               denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu);
@@ -1800,9 +2518,9 @@
       const savedTokens = Math.max(0, fullTokens - sentTokens);
       const savingsRatio = sentTokens > 0 && fullTokens > sentTokens ? fullTokens / sentTokens : 1.0;
 
-      const stats = idx.getStats();
       const meta = {
         enabled: true,
+        deliveryMode: "native",
         compressed: hasEvictedHistory && savedTokens > 0,
         backendUsed,
         fullTokens,
@@ -1821,6 +2539,7 @@
         ledgerText,
         retrievedHits,
         originAnchors,
+        toolCalls: [],
         stats,
       };
       idx.lastQueryMeta = meta;
@@ -1828,6 +2547,8 @@
       return {
         contents,
         systemInstruction: combinedSystemInstruction,
+        tools: [],
+        firstHotTurnIdx,
         meta,
       };
     }
