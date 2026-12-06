@@ -1,6 +1,6 @@
 /* ==========================================================================
    js/ember-neural.js
-   - Real Trained Ember v4 Neural Encoder in Browser WebGPU (with CPU Fallback)
+   - Real Trained Ember v5 Neural Encoder in Browser WebGPU (with CPU Fallback)
    - Loads `models/ember_v4_enc_int8.bin` (EMBV4Q81, 53.6 MiB per-row INT8,
      0.99995+ cosine parity to FP32 `ember_v4_contrastive_d2560_g8.nemb2`)
    - Includes:
@@ -503,7 +503,7 @@
   }
 
   /* ========================================================================
-     3. Ember v4 Neural Encoder Runtime (WebGPU Primary + CPU Fallback)
+     3. Ember v5 Neural Encoder Runtime (WebGPU Primary + CPU Fallback)
         - ZERO per-call GPUBuffer / GPUBindGroup allocations (all preallocated!)
         - Single batched GPUComputePass per forward pass (zero pass thrashing)
         - Releases ~33 MiB of GPU-only CPU weight copies once uploaded to VRAM
@@ -603,7 +603,7 @@
           }
           return true;
         } catch (err) {
-          this.lastError = err?.message || "Failed to load Ember v4 neural encoder";
+          this.lastError = err?.message || "Failed to load Ember v5 neural encoder";
           this.loaded = false;
           throw err;
         } finally {
@@ -623,6 +623,8 @@
       let cache = null;
       try {
         if (typeof caches !== "undefined") {
+          // Reclaim ~55 MiB from superseded Ember v4 cache on returning desktop/mobile browsers
+          caches.delete("ember-v4-weights-v1").catch(() => {});
           cache = await caches.open(CACHE_NAME);
           const cached = await cache.match(url);
           if (cached && cached.ok) {
@@ -664,7 +666,7 @@
             lastPct = pct;
             const mb = (loaded / (1024 * 1024)).toFixed(1);
             const totMb = (total / (1024 * 1024)).toFixed(1);
-            onProgress({ stage: `Downloading Ember v4 INT8 (${mb} / ${totMb} MiB)…`, pct });
+            onProgress({ stage: `Downloading Ember v5 INT8 (${mb} / ${totMb} MiB)…`, pct });
           }
         }
       }
@@ -691,7 +693,7 @@
       let magic = "";
       for (let i = 0; i < 8; i++) magic += String.fromCharCode(u8[i]);
       if (magic !== "EMBV4Q81") {
-        throw new Error(`Invalid Ember v4 model header: ${magic}`);
+        throw new Error(`Invalid Ember v5 model header: ${magic}`);
       }
       const dv = new DataView(buf);
       const hdrLen = dv.getUint32(8, true);
@@ -985,13 +987,13 @@
     }
 
     async encodeText(text, useWebGPU = true) {
-      if (!this.loaded) throw new Error("Ember v4 neural encoder not loaded");
+      if (!this.loaded) throw new Error("Ember v5 neural encoder not loaded");
       const tokens = this.tokenize(text);
       return this.encodeTokens(tokens, useWebGPU);
     }
 
     async encodeTokens(tokens, useWebGPU = true) {
-      if (!this.loaded) throw new Error("Ember v4 neural encoder not loaded");
+      if (!this.loaded) throw new Error("Ember v5 neural encoder not loaded");
       if (useWebGPU && this.gpuReady && this.device) {
         return this._encodeTokensWebGPU(tokens);
       }

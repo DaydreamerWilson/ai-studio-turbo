@@ -1,9 +1,9 @@
 /* ==========================================================================
    js/ember.js
-   - Ember v4 Hierarchical Concept Memory & Dynamic World-State Ledger
-   - Faithfully ports Neuronlab Ember v4's 3-pillar architecture to the browser:
+   - Ember v5 Hierarchical Concept Memory & Dynamic World-State Ledger
+   - Faithfully ports Neuronlab Ember v5's 3-pillar architecture to the browser:
      1) Pillar 1: Hybrid Dense INT8 (local subword-hash / Gemini INT8 / optional
-        local CUDA Ember v4 server) + Stemmed BM25/IDF + info_density retrieval
+        local CUDA Ember v5 server) + Stemmed BM25/IDF + info_density retrieval
         with +-N scene-window expansion
      2) Pillar 2: Query-Ranked Two-Tier Dynamic Fact Ledger + Deterministic
         Scanner (EXACT specs/codes/quotes, ENTITY origin lock, strict
@@ -45,7 +45,7 @@
   const LOCAL_VEC_DIM = 256; // Compact 256-D INT8 semantic vector per page (~256 B/page)
 
   /* ========================================================================
-     WebGPU Compute Accelerator for Ember v4 Packed INT8 Cosine Scoring
+     WebGPU Compute Accelerator for Ember v5 Packed INT8 Cosine Scoring
      - Packs 4x INT8 coordinates per u32 (exact 4x VRAM savings on browser GPU)
      - Incremental buffer upload (O(delta) per turn) + automatic CPU fallback
      ======================================================================== */
@@ -550,6 +550,8 @@
       }
       this.dbPromise = new Promise((resolve) => {
         try {
+          // Reclaim superseded Ember v4 vector store on returning browsers
+          try { indexedDB.deleteDatabase("ember-v4-vec-cache"); } catch {}
           const req = indexedDB.open("ember-v5-vec-cache", 1);
           req.onupgradeneeded = () => {
             const db = req.result;
@@ -656,7 +658,7 @@
   const emberVecCache = new EmberVecCache(8192);
 
   /* ========================================================================
-     Ember v4 Session Index (Incremental, Zero-Lag even at 1M+ tokens)
+     Ember v5 Session Index (Incremental, Zero-Lag even at 1M+ tokens)
      ======================================================================== */
   class EmberSessionIndex {
     constructor(sessionId) {
@@ -946,7 +948,7 @@
         }
       }
 
-      // 2) STATE: Strict subject-only state flips with Ember v4 figurative "drowned by/out" guard!
+      // 2) STATE: Strict subject-only state flips with Ember v5 figurative "drowned by/out" guard!
       const sents = text.match(/[^.!?\n]+[.!?\n]?/g) || [];
       const stateRe = /\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\s+(?:was\s+)?(killed|died|dead|destroyed|sank|lost|abandoned|captured|arrested|retired|deprecated|replaced|disabled|offline|collapsed|drowned)\b([^.!?\n]{0,70})/g;
       for (let i = 0; i < sents.length; i++) {
@@ -959,7 +961,7 @@
           const verb = sm[2].toLowerCase();
           const tail = (sm[3] || "").trim();
           if (GENERIC_CAPS.has(subj)) continue;
-          // Figurative "drowned by/out/in noise" exclusion (exact Ember v4 guard!)
+          // Figurative "drowned by/out/in noise" exclusion (exact Ember v5 guard!)
           if (verb === "drowned" && /^(by|out|in\s+(?:the\s+)?(?:noise|sound|roar|thunder|rain|crowd|static))/i.test(tail)) {
             continue;
           }
@@ -1146,7 +1148,7 @@
       return episodes;
     }
 
-    // Neural Ember v4 INT8 WebGPU/CPU embeddings (bounded, non-blocking, targeted!)
+    // Neural Ember v5 INT8 WebGPU/CPU embeddings (bounded, non-blocking, targeted!)
     async ensureNeuralDenseEmbeddings(useWebGPU = true, maxBatch = 16, signal = null, onProgress = null) {
       const neural = AIStudio.EmberNeural;
       if (!neural || !neural.loaded) return false;
@@ -1290,7 +1292,7 @@
       const qTerms = extractLexicalTerms(queryText);
       const qLocal = encodeLocalFloat(queryText, qTerms);
 
-      // Mean-center query vector (z - mu) to prevent anisotropy bias (exact Ember v4 trick!)
+      // Mean-center query vector (z - mu) to prevent anisotropy bias (exact Ember v5 trick!)
       const invN = 1.0 / Math.max(1, N);
       const qCentered = new Float32Array(LOCAL_VEC_DIM);
       let qNormSq = 0;
@@ -1386,7 +1388,7 @@
       return { hits: chosen, queryMs, computeDevice };
     }
 
-    // Synchronous CPU Hybrid Ember v4 Query
+    // Synchronous CPU Hybrid Ember v5 Query
     query(queryText, opts = {}) {
       const t0 = performance.now();
       const N = this.pages.length;
@@ -1415,7 +1417,7 @@
       return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, "CPU INT8");
     }
 
-    // WebGPU-Accelerated Async Hybrid Ember v4 Query (with seamless CPU fallback)
+    // WebGPU-Accelerated Async Hybrid Ember v5 Query (with seamless CPU fallback)
     async queryAsync(queryText, opts = {}) {
       const t0 = performance.now();
       const N = this.pages.length;
@@ -1591,7 +1593,7 @@
   }
 
   /* ========================================================================
-     Ember v4 Manager (Session Cache + Local CUDA Server Bridge + Context Builder)
+     Ember v5 Manager (Session Cache + Local CUDA Server Bridge + Context Builder)
      ======================================================================== */
   class EmberMemoryManager {
     constructor() {
@@ -1683,7 +1685,7 @@
       return f;
     }
 
-    // Optional Local CUDA Ember v4 Bridge query (runs real ember_v4_contrastive_d2560_g8.nemb2 on RTX GPU!)
+    // Optional Local CUDA Ember v5 Bridge query (runs real ember_v4_contrastive_d2560_g8.nemb2 on RTX GPU!)
     async queryLocalCudaBridge(serverUrl, session, queryText, topK, expandNeighbors, signal) {
       const base = (serverUrl || "http://127.0.0.1:8787").replace(/\/+$/, "");
       const turns = (session.turns || [])
@@ -1706,7 +1708,7 @@
     }
 
     /**
-     * Builds the Ember v4 compressed API payload:
+     * Builds the Ember v5 compressed API payload:
      *   [Original System Instruction]
     /**
      * Determines whether thinking is active for the current model + settings.
@@ -1812,7 +1814,7 @@
         {
           name: "ember_search_memory",
           description:
-            "Search archived (evicted) earlier conversation turns using Ember v4 Neural INT8 + Episode centroids + hybrid semantic/lexical retrieval. For distant or conceptual recall, pass 2-4 varied synonym/concept queries in `queries` (or a brief hypothetical answer snippet) for Reciprocal Rank Fusion!",
+            "Search archived (evicted) earlier conversation turns using Ember v5 Neural INT8 + Episode centroids + hybrid semantic/lexical retrieval. For distant or conceptual recall, pass 2-4 varied synonym/concept queries in `queries` (or a brief hypothetical answer snippet) for Reciprocal Rank Fusion!",
           parameters: {
             type: "OBJECT",
             properties: {
@@ -1876,7 +1878,7 @@
         {
           name: "ember_get_fact_ledger",
           description:
-            "Query the Ember v4 Canonical World-State Fact Ledger for authoritative tracked entities, names, numbers, rules, and user-pinned facts across the full conversation.",
+            "Query the Ember v5 Canonical World-State Fact Ledger for authoritative tracked entities, names, numbers, rules, and user-pinned facts across the full conversation.",
           parameters: {
             type: "OBJECT",
             properties: {
@@ -1914,7 +1916,7 @@
     }
 
     /**
-     * Executes an on-demand Ember v4 tool call locally in the browser (or local CUDA bridge).
+     * Executes an on-demand Ember v5 tool call locally in the browser (or local CUDA bridge).
      */
     async executeToolCall({ name, args = {}, session, settings, firstHotTurnIdx = null, signal = null }) {
       const t0 = performance.now();
@@ -1940,7 +1942,7 @@
           name,
           args,
           queryMs,
-          backendUsed: "Ember v4 Fact Ledger",
+          backendUsed: "Ember v5 Fact Ledger",
           hits: [],
           ledgerText: ledgerText || "",
           summary: `${idx.getStats().numFacts} tracked facts (${queryMs.toFixed(1)} ms)`,
@@ -2029,7 +2031,7 @@
           name,
           args,
           queryMs,
-          backendUsed: "Ember v4 Episode Map",
+          backendUsed: "Ember v5 Episode Map",
           hits: [],
           ledgerText: "",
           summary: `${eps.length} archived episode(s) (${queryMs.toFixed(1)} ms)`,
@@ -2065,7 +2067,7 @@
           name,
           args,
           queryMs,
-          backendUsed: "Ember v4 Verbatim Window",
+          backendUsed: "Ember v5 Verbatim Window",
           hits: [],
           ledgerText: "",
           summary: `Turns ${startI + 1}–${endI + 1} verbatim (${queryMs.toFixed(1)} ms)`,
@@ -2130,8 +2132,8 @@
             if (denseQueryVecs.length > 0 && denseQueryVecs[0]) {
               const nst = AIStudio.EmberNeural.getStatus();
               backendUsed = nst.gpuReady && useGpu
-                ? `Ember v4 Neural INT8 (${nst.adapterName || "WebGPU"})`
-                : "Ember v4 Neural INT8 (CPU)";
+                ? `Ember v5 Neural INT8 (${nst.adapterName || "WebGPU"})`
+                : "Ember v5 Neural INT8 (CPU)";
             }
           }
         } catch {
@@ -2150,7 +2152,7 @@
           if (bridgeRes && Array.isArray(bridgeRes.hits)) {
             hits = bridgeRes.hits;
             ledgerText = bridgeRes.ledger || "";
-            backendUsed = bridgeRes.device || "Local CUDA Ember v4";
+            backendUsed = bridgeRes.device || "Local CUDA Ember v5";
           }
         } catch {
           backendUsed = "Hybrid Local INT8 (CUDA offline)";
@@ -2179,7 +2181,7 @@
           });
           hits = qr.hits || [];
           queryMs = qr.queryMs || 0;
-          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v4 Neural")) {
+          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v5 Neural")) {
             backendUsed = `${backendUsed} · ${qr.computeDevice}`;
           }
         } else {
@@ -2286,7 +2288,7 @@
           const maxChars = Math.floor(hotTokenCap * 3.6);
           const head = Math.floor(maxChars * 0.65);
           const tail = maxChars - head;
-          text = `${t.content.slice(0, head)}\n\n[... Ember v4 archived middle of mega-turn into concept index ...]\n\n${t.content.slice(-tail)}`;
+          text = `${t.content.slice(0, head)}\n\n[... Ember v5 archived middle of mega-turn into concept index ...]\n\n${t.content.slice(-tail)}`;
         }
         hotTurns.unshift({
           role: t.role === "user" ? "user" : "model",
@@ -2306,10 +2308,11 @@
         const tools = toolsActive ? this.getToolDeclarations() : [];
         const emberManifest = toolsActive
           ? [
-              `[EMBER v4 ON-DEMAND MEMORY TOOLS ACTIVE]`,
-              `Earlier conversation turns 1–${firstHotTurnIdx} (${stats.numPages.toLocaleString()} INT8 concept pages, ${stats.numFacts} tracked facts) are archived in Ember v4 instead of pre-loaded into your prompt.`,
-              `Use your Ember tools ONLY when needed:`,
-              `- Call \`ember_search_memory(query, queries?)\` whenever the user references earlier discussions, names, numbers, quotes, code, or decisions not visible in the recent hot turns below. For distant/vague topics, pass 2–4 conceptual/synonym queries in \`queries\` for Reciprocal Rank Fusion.`,
+              `[EMBER v5 ON-DEMAND MEMORY TOOLS ACTIVE]`,
+              `Earlier conversation turns 1–${firstHotTurnIdx} (${stats.numPages.toLocaleString()} INT8 concept pages, ${stats.numFacts} tracked facts) are archived in Ember v5 instead of pre-loaded into your prompt.`,
+              `Use your Ember tools ONLY when needed — and batch complementary calls in PARALLEL in a single round whenever possible to minimize latency and token overhead:`,
+              `- Call \`ember_scan_all_mentions(terms)\` for counting ('how many'), listing ('which all'), or checking every mention of a person/item/decision across the full archive (~900 tok for 28 dated snippets).`,
+              `- Call \`ember_search_memory(query, queries?)\` for rich verbatim scenes when the user references earlier discussions, names, numbers, quotes, code, or decisions not visible in the hot turns below. Pass 2–4 conceptual/synonym queries in \`queries\` for Reciprocal Rank Fusion on distant topics.`,
               `- Call \`ember_list_episodes()\` to scan high-level 8-turn thematic chapters across the archived conversation.`,
               `- Call \`ember_get_fact_ledger(query?)\` to verify authoritative tracked entities, rules, or user-pinned facts.`,
               `- Call \`ember_read_turn_window(turn_number, radius)\` to inspect exact verbatim turns around a hit.`,
@@ -2334,8 +2337,8 @@
         if (mode === "ember-v4-webgpu") {
           const nst = AIStudio.EmberNeural?.getStatus?.();
           backendLabel = nst?.loaded
-            ? `On-Demand Tool · Ember v4 INT8 (${nst.gpuReady && settings.emberWebGPU !== false ? "WebGPU" : "CPU"})`
-            : "On-Demand Tool · Ember v4 INT8";
+            ? `On-Demand Tool · Ember v5 INT8 (${nst.gpuReady && settings.emberWebGPU !== false ? "WebGPU" : "CPU"})`
+            : "On-Demand Tool · Ember v5 INT8";
         } else if (mode === "local-cuda") {
           backendLabel = "On-Demand Tool · Local CUDA";
         } else if (mode === "gemini") {
@@ -2408,12 +2411,12 @@
             if (denseQueryVec) {
               const nst = AIStudio.EmberNeural.getStatus();
               backendUsed = nst.gpuReady && useGpu
-                ? `Ember v4 Neural INT8 (${nst.adapterName || "WebGPU"})`
-                : "Ember v4 Neural INT8 (CPU)";
+                ? `Ember v5 Neural INT8 (${nst.adapterName || "WebGPU"})`
+                : "Ember v5 Neural INT8 (CPU)";
             }
           }
         } catch {
-          backendUsed = "Hybrid Local INT8 (Ember v4 model unavailable)";
+          backendUsed = "Hybrid Local INT8 (Ember v5 model unavailable)";
         }
       } else if (hasEvictedHistory && !previewOnly && mode === "local-cuda") {
         try {
@@ -2428,7 +2431,7 @@
           if (bridgeRes && Array.isArray(bridgeRes.hits)) {
             cudaHits = bridgeRes.hits;
             cudaLedger = bridgeRes.ledger || "";
-            backendUsed = bridgeRes.device || "Local CUDA Ember v4";
+            backendUsed = bridgeRes.device || "Local CUDA Ember v5";
           }
         } catch {
           backendUsed = "Hybrid Local INT8 (CUDA server offline)";
@@ -2466,7 +2469,7 @@
           });
           retrievedHits = qr.hits;
           queryMs = qr.queryMs;
-          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v4 Neural")) {
+          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v5 Neural")) {
             backendUsed = `${backendUsed} · ${qr.computeDevice}`;
           }
           ledgerText = idx.formatFactLedger(Math.floor(memBudgetChars * 0.34), queryText);
@@ -2477,16 +2480,16 @@
         ledgerText = idx.formatFactLedger(Math.min(1200, Math.floor(memBudgetChars * 0.3)), queryText);
       }
 
-      // Assemble structured Ember v4 memory block inside systemInstruction
+      // Assemble structured Ember v5 memory block inside systemInstruction
       const memSections = [];
       if (ledgerText) {
-        memSections.push(`[EMBER v4 CANONICAL WORLD-STATE LEDGER — Treat as authoritative canon]\n${ledgerText}`);
+        memSections.push(`[EMBER v5 CANONICAL WORLD-STATE LEDGER — Treat as authoritative canon]\n${ledgerText}`);
       }
       if (originAnchors.length > 0) {
         const anchorBody = originAnchors
           .map((a) => `[Origin T${a.turnIndex + 1}] ${a.text}`)
           .join("\n---\n");
-        memSections.push(`[EMBER v4 ORIGIN ANCHORS]\n${anchorBody}`);
+        memSections.push(`[EMBER v5 ORIGIN ANCHORS]\n${anchorBody}`);
       }
       if (retrievedHits.length > 0) {
         let remChars = Math.max(800, memBudgetChars - memSections.join("\n\n").length);
@@ -2500,13 +2503,13 @@
           remChars -= block.length;
         }
         if (hitBlocks.length > 0) {
-          memSections.push(`[EMBER v4 RETRIEVED SCENES — Relevant earlier context]\n${hitBlocks.join("\n\n")}`);
+          memSections.push(`[EMBER v5 RETRIEVED SCENES — Relevant earlier context]\n${hitBlocks.join("\n\n")}`);
         }
       }
 
       const baseSys = (session.systemInstruction || "").trim();
       const emberBlock = memSections.length > 0
-        ? `${memSections.join("\n\n")}\n\n[End of Ember v4 Memory — Continue seamlessly from the active recent turns below.]`
+        ? `${memSections.join("\n\n")}\n\n[End of Ember v5 Memory — Continue seamlessly from the active recent turns below.]`
         : "";
       const combinedSystemInstruction = baseSys && emberBlock
         ? `${baseSys}\n\n${emberBlock}`

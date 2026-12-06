@@ -90,7 +90,7 @@
     const apiKeyInput = $("api-key-input");
     const engineModePill = $("engine-mode-pill");
 
-    // Ember v4 Memory controls
+    // Ember v5 Memory controls
     const emberBtn = $("ember-btn");
     const emberBtnLabel = $("ember-btn-label");
     const emberEnabledToggle = $("ember-enabled-toggle");
@@ -407,7 +407,7 @@
       engineModePill.textContent = hasKey ? "Live Gemini API" : "Local Simulator";
       engineModePill.classList.toggle("live", hasKey);
 
-      // Sync Ember v4 Memory settings
+      // Sync Ember v5 Memory settings
       const emberOn = Boolean(s.emberEnabled);
       const effDelivery = EmberMemory ? EmberMemory.resolveDeliveryMode(s) : "native";
       const deliveryChip = effDelivery === "tool" ? "Active · Tool" : "Active · Native";
@@ -1194,7 +1194,7 @@ for await (const chunk of response) {
     });
 
     /* ----------------------------------------------------------------------
-       Ember v4 Memory Inspector, Fact Ledger & Live Search
+       Ember v5 Memory Inspector, Fact Ledger & Live Search
        ---------------------------------------------------------------------- */
     function formatCompactRatio(r) {
       if (!r || r <= 1.05) return "1.0×";
@@ -1314,11 +1314,11 @@ for await (const chunk of response) {
         $("ember-seg-ledger").style.width = "0%";
         $("ember-seg-retrieved").style.width = "0%";
         previewEl.textContent =
-          "Add turns to this session or run a Stress Lab test (+1M Tokens) to preview Ember v4's compressed context payload.";
+          "Add turns to this session or run a Stress Lab test (+1M Tokens) to preview Ember v5's compressed context payload.";
         return;
       }
 
-      // Preview locally without spending Gemini API quota (uses loaded Ember v4 neural encoder if ready!)
+      // Preview locally without spending Gemini API quota (uses loaded Ember v5 neural encoder if ready!)
       const neuralReady = Boolean(AIStudio.EmberNeural?.loaded);
       const previewSettings = {
         ...store.settings,
@@ -1359,7 +1359,7 @@ for await (const chunk of response) {
         : "--- systemInstruction (Canonical Ledger + Origin Anchors + Top-K Retrieved Scenes) ---";
 
       previewEl.textContent =
-        `=== EMBER v4 PAYLOAD [${isToolMode ? "ON-DEMAND TOOL" : "NATIVE FEED"}] (${pack.meta.fullTokens.toLocaleString()} -> ${pack.meta.sentTokens.toLocaleString()} tok | ${formatCompactRatio(pack.meta.savingsRatio)}) ===\n\n` +
+        `=== EMBER v5 PAYLOAD [${isToolMode ? "ON-DEMAND TOOL" : "NATIVE FEED"}] (${pack.meta.fullTokens.toLocaleString()} -> ${pack.meta.sentTokens.toLocaleString()} tok | ${formatCompactRatio(pack.meta.savingsRatio)}) ===\n\n` +
         `${sysHeader}\n` +
         `${sysPreviewStr}${toolsSection}\n\n` +
         `--- contents (Tier-1 Hot Sliding Window: ${pack.contents.length} turns, ${pack.meta.hotTokens.toLocaleString()} tok) ---\n` +
@@ -1461,7 +1461,7 @@ for await (const chunk of response) {
       const q = (queryText || "").trim();
       if (!q) {
         emberLastSearchKey = "";
-        metaEl.textContent = "Enter a query to run Ember v4 hybrid INT8 semantic + BM25 retrieval across all turns.";
+        metaEl.textContent = "Enter a query to run Ember v5 hybrid INT8 semantic + BM25 retrieval across all turns.";
         resultsEl.innerHTML = "";
         return;
       }
@@ -1483,14 +1483,14 @@ for await (const chunk of response) {
       renderEmberSearchHits(fastRes.hits, resultsEl);
       metaEl.textContent = `Found ${fastRes.hits.length} scene windows across ${idx.pages.length.toLocaleString()} INT8 pages in ${fastRes.queryMs.toFixed(2)} ms (${fastRes.computeDevice}).`;
 
-      // Stage 2: Optional Targeted Ember v4 Neural Rerank (loads ONCE, encodes only top candidates, cached!)
+      // Stage 2: Optional Targeted Ember v5 Neural Rerank (loads ONCE, encodes only top candidates, cached!)
       if (store.settings.emberMode === "ember-v4-webgpu" && AIStudio.EmberNeural && idx.pages.length > 0) {
         if (!AIStudio.EmberNeural.loaded) {
           if (emberNeuralLoadFailed) {
             metaEl.textContent += " · Neural model offline (click Retry in Settings to load).";
             return;
           }
-          metaEl.textContent = `Showing instant results (${fastRes.queryMs.toFixed(1)} ms) · Loading Ember v4 INT8 encoder once…`;
+          metaEl.textContent = `Showing instant results (${fastRes.queryMs.toFixed(1)} ms) · Loading Ember v5 INT8 encoder once…`;
           const ok = await loadEmberNeuralEncoder(false);
           if (signal.aborted || seq !== emberSearchSeq || !ok) return;
         }
@@ -1504,7 +1504,7 @@ for await (const chunk of response) {
         if (uncachedCount > 0) {
           await idx.encodeNeuralPages(candIds, useGpu, signal, ({ done, total }) => {
             if (!signal.aborted && seq === emberSearchSeq) {
-              metaEl.textContent = `Reranking with Ember v4 Neural INT8 (${done}/${total} pages cached)…`;
+              metaEl.textContent = `Reranking with Ember v5 Neural INT8 (${done}/${total} pages cached)…`;
             }
           });
           if (signal.aborted || seq !== emberSearchSeq) return;
@@ -1523,8 +1523,8 @@ for await (const chunk of response) {
         const totalNeuralMs = performance.now() - tNeural0;
         const nst = AIStudio.EmberNeural.getStatus();
         const label = nst.gpuReady && useGpu
-          ? `Ember v4 Neural INT8 · WebGPU (${nst.adapterName || "GPU"})`
-          : "Ember v4 Neural INT8 · CPU";
+          ? `Ember v5 Neural INT8 · WebGPU (${nst.adapterName || "GPU"})`
+          : "Ember v5 Neural INT8 · CPU";
         metaEl.textContent = `Found ${neuralRes.hits.length} scene windows across ${idx.pages.length.toLocaleString()} pages (${idx.neuralEncodedCount}/${idx.pages.length} neural-cached) in ${totalNeuralMs.toFixed(1)} ms (${label}).`;
         renderEmberSearchHits(neuralRes.hits, resultsEl);
       }
@@ -1585,7 +1585,7 @@ for await (const chunk of response) {
       store.settings.emberEnabled = emberEnabledToggle.checked;
       store.savePrefs();
       syncSettingsUI();
-      showToast(store.settings.emberEnabled ? "Ember v4 Memory enabled" : "Ember v4 Memory disabled (sending full context)");
+      showToast(store.settings.emberEnabled ? "Ember v5 Memory enabled" : "Ember v5 Memory disabled (sending full context)");
     });
 
     emberBudgetSlider.addEventListener("input", () => {
@@ -1658,8 +1658,8 @@ for await (const chunk of response) {
       const st = neural.getStatus();
       if (st.loaded) {
         emberNeuralStatus.textContent = st.gpuReady
-          ? `Ember v4 INT8 Ready · WebGPU (${st.adapterName || "GPU"})`
-          : "Ember v4 INT8 Ready · CPU";
+          ? `Ember v5 INT8 Ready · WebGPU (${st.adapterName || "GPU"})`
+          : "Ember v5 INT8 Ready · CPU";
         emberLoadNeuralBtn.textContent = "Ready ✓";
         emberLoadNeuralBtn.disabled = true;
         if (emberNeuralTrack) emberNeuralTrack.hidden = true;
@@ -1669,7 +1669,7 @@ for await (const chunk of response) {
         emberLoadNeuralBtn.disabled = false;
         if (emberNeuralTrack) emberNeuralTrack.hidden = true;
       } else {
-        emberNeuralStatus.textContent = "Ember v4 INT8 (53.6 MiB · cached once)";
+        emberNeuralStatus.textContent = "Ember v5 INT8 (53.6 MiB · cached once)";
         emberLoadNeuralBtn.textContent = "Load";
         emberLoadNeuralBtn.disabled = false;
         if (emberNeuralTrack) emberNeuralTrack.hidden = true;
@@ -1696,8 +1696,8 @@ for await (const chunk of response) {
           const st = neural.getStatus();
           showToast(
             st.gpuReady
-              ? `Ember v4 INT8 neural encoder loaded on WebGPU (${st.adapterName || "GPU"})`
-              : "Ember v4 INT8 neural encoder loaded (CPU INT8)"
+              ? `Ember v5 INT8 neural encoder loaded on WebGPU (${st.adapterName || "GPU"})`
+              : "Ember v5 INT8 neural encoder loaded (CPU INT8)"
           );
         }
         return true;
@@ -1708,7 +1708,7 @@ for await (const chunk of response) {
           EmberMemory.scheduleBackgroundNeuralIndex(store.getActiveSession(), store.settings);
         }
         if (!alreadyInFlight) {
-          showToast(err?.message || "Could not load Ember v4 neural encoder");
+          showToast(err?.message || "Could not load Ember v5 neural encoder");
         }
         return false;
       }

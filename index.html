@@ -128,7 +128,7 @@
         </div>
 
         <div class="top-bar-right">
-          <button class="toolbar-btn ember-btn" id="ember-btn" title="Ember v4 Memory Inspector — Concept Pages, Fact Ledger &amp; Live Search">
+          <button class="toolbar-btn ember-btn" id="ember-btn" title="Ember v5 Memory Inspector — Concept Pages, Fact Ledger &amp; Live Search">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
               <path d="M12.5 2.5C12.5 6.8 9.2 8.7 9.2 12.2C9.2 14.1 10.6 15.5 12.3 15.5C14.2 15.5 15.4 14.1 15.4 12.1C15.4 10.7 14.8 9.6 14.2 8.7C16.8 10 18.8 12.4 18.8 15.4C18.8 19.1 15.8 21.8 12 21.8C8.2 21.8 5.2 19.1 5.2 15.2C5.2 10.8 8.3 7.5 12.5 2.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
             </svg>
@@ -427,14 +427,14 @@
           </div>
         </div>
 
-        <!-- Ember v4 Memory Compression -->
+        <!-- Ember v5 Memory Compression -->
         <div class="setting-group card-group ember-card" id="ember-card">
           <div class="setting-row">
             <div class="ember-card-title-wrap">
-              <span class="setting-group-title">Ember v4 Memory</span>
+              <span class="setting-group-title">Ember v5 Memory</span>
               <span class="ember-status-chip active" id="ember-status-chip">Active</span>
             </div>
-            <label class="switch" title="Enable Ember v4 concept-page + Fact Ledger compression">
+            <label class="switch" title="Enable Ember v5 concept-page + Fact Ledger compression">
               <input type="checkbox" id="ember-enabled-toggle" checked />
               <span class="slider"></span>
             </label>
@@ -495,8 +495,8 @@
 
             <div class="ember-neural-box" id="ember-neural-box">
               <div class="setting-row">
-                <span class="ember-neural-status" id="ember-neural-status">Ember v4 INT8 (53.6 MiB · cached once)</span>
-                <button type="button" class="icon-btn sm" id="ember-load-neural-btn" title="Download &amp; initialize trained Ember v4 INT8 neural encoder">Load</button>
+                <span class="ember-neural-status" id="ember-neural-status">Ember v5 INT8 (53.6 MiB · cached once)</span>
+                <button type="button" class="icon-btn sm" id="ember-load-neural-btn" title="Download &amp; initialize trained Ember v5 INT8 neural encoder">Load</button>
               </div>
               <div class="ember-neural-track" id="ember-neural-track" hidden>
                 <div class="ember-neural-fill" id="ember-neural-fill" style="width: 0%"></div>
@@ -505,7 +505,7 @@
 
             <div class="setting-row">
               <label class="sub-label" for="ember-webgpu-toggle">WebGPU acceleration <span class="ember-status-chip" id="ember-webgpu-chip">Checking…</span></label>
-              <label class="switch" title="Run Ember v4 packed INT8 cosine scoring via WGSL WebGPU compute shader">
+              <label class="switch" title="Run Ember v5 packed INT8 cosine scoring via WGSL WebGPU compute shader">
                 <input type="checkbox" id="ember-webgpu-toggle" checked />
                 <span class="slider"></span>
               </label>
@@ -731,7 +731,7 @@
     </div>
   </div>
 
-  <!-- Ember v4 Memory Inspector Modal -->
+  <!-- Ember v5 Memory Inspector Modal -->
   <div class="modal-backdrop" id="ember-modal" hidden>
     <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="ember-modal-title">
       <div class="modal-header">
@@ -739,7 +739,7 @@
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
             <path d="M12.5 2.5C12.5 6.8 9.2 8.7 9.2 12.2C9.2 14.1 10.6 15.5 12.3 15.5C14.2 15.5 15.4 14.1 15.4 12.1C15.4 10.7 14.8 9.6 14.2 8.7C16.8 10 18.8 12.4 18.8 15.4C18.8 19.1 15.8 21.8 12 21.8C8.2 21.8 5.2 19.1 5.2 15.2C5.2 10.8 8.3 7.5 12.5 2.5Z" stroke="var(--ember-accent, #ff8a4c)" stroke-width="1.8" stroke-linejoin="round"/>
           </svg>
-          <h3 id="ember-modal-title">Ember v4 Memory</h3>
+          <h3 id="ember-modal-title">Ember v5 Memory</h3>
           <span class="ember-status-chip active" id="ember-modal-badge">Active</span>
         </div>
         <button class="icon-btn sm" id="close-ember-modal" aria-label="Close">&times;</button>
@@ -803,7 +803,7 @@
                 <button type="button" class="toolbar-btn" id="ember-copy-payload-btn">Copy</button>
               </div>
             </div>
-            <pre class="modal-code ember-payload-pre"><code id="ember-payload-preview">Add turns to this session or run a Stress Lab test to inspect Ember v4's compressed context payload.</code></pre>
+            <pre class="modal-code ember-payload-pre"><code id="ember-payload-preview">Add turns to this session or run a Stress Lab test to inspect Ember v5's compressed context payload.</code></pre>
           </div>
         </section>
 
@@ -847,7 +847,7 @@
             />
             <button type="submit" class="run-btn sm">Search</button>
           </form>
-          <div class="ember-search-meta" id="ember-search-meta">Enter a query to run Ember v4 hybrid INT8 semantic + BM25 retrieval across all turns.</div>
+          <div class="ember-search-meta" id="ember-search-meta">Enter a query to run Ember v5 hybrid INT8 semantic + BM25 retrieval across all turns.</div>
           <div class="ember-search-results" id="ember-search-results"></div>
         </section>
       </div>
