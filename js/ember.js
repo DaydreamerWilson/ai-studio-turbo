@@ -2272,16 +2272,20 @@
       const mode = settings.emberMode || "ember-v4-webgpu";
       const deliveryMode = this.resolveDeliveryMode(settings);
 
-      // Hot window = last `hotTurnsCount` turns (capped to ~60% of active budget so huge single turns don't blow budget)
-      const hotStartIdx = Math.max(0, turns.length - hotTurnsCount);
+      // Token-aware Hot Window: keep at least `hotTurnsCount` recent turns, AND keep absorbing
+      // additional recent verbatim turns while well inside `hotTokenCap` (up to 64 turns) so
+      // short-turn roleplay/chats (~25 tok/turn) don't starve a 6,000-tok budget down to 114 tok!
+      const maxHotTurns = Math.max(hotTurnsCount, 64);
+      const hotStartIdx = Math.max(0, turns.length - maxHotTurns);
       const hotTurns = [];
       let hotTokens = 0;
-      const hotTokenCap = Math.floor(budgetTokens * 0.62);
+      const hotTokenCap = Math.floor(budgetTokens * 0.58);
 
       for (let i = turns.length - 1; i >= hotStartIdx; i--) {
         const t = turns[i];
         const tToks = t.tokens || estimateTokens(t.content);
-        if (hotTurns.length > 0 && hotTokens + tToks > hotTokenCap) break;
+        if (hotTurns.length >= hotTurnsCount && hotTokens + tToks > hotTokenCap) break;
+        if (hotTurns.length > 0 && hotTokens + tToks > Math.floor(budgetTokens * 0.72)) break;
         let text = t.content;
         // If even the single latest user turn exceeds budget, keep head + tail cleanly
         if (hotTurns.length === 0 && tToks > hotTokenCap * 1.15) {
@@ -2302,23 +2306,37 @@
       const hasEvictedHistory = firstHotTurnIdx > 0;
       const stats = idx.getStats();
 
-      // ---- ON-DEMAND TOOL MODE (Thinking models): zero passive feed, model queries Ember when needed! ----
+      // ---- ON-DEMAND TOOL MODE (Thinking models): compact World-State Ledger + Recent Episodes + On-Demand Tools ----
       if (deliveryMode === "tool") {
         const toolsActive = hasEvictedHistory || stats.numFacts > 0;
         const tools = toolsActive ? this.getToolDeclarations() : [];
-        const emberManifest = toolsActive
-          ? [
-              `[EMBER v5 ON-DEMAND MEMORY TOOLS ACTIVE]`,
-              `Earlier conversation turns 1–${firstHotTurnIdx} (${stats.numPages.toLocaleString()} INT8 concept pages, ${stats.numFacts} tracked facts) are archived in Ember v5 instead of pre-loaded into your prompt.`,
-              `Use your Ember tools ONLY when needed — and batch complementary calls in PARALLEL in a single round whenever possible to minimize latency and token overhead:`,
-              `- Call \`ember_scan_all_mentions(terms)\` for counting ('how many'), listing ('which all'), or checking every mention of a person/item/decision across the full archive (~900 tok for 28 dated snippets).`,
-              `- Call \`ember_search_memory(query, queries?)\` for rich verbatim scenes when the user references earlier discussions, names, numbers, quotes, code, or decisions not visible in the hot turns below. Pass 2–4 conceptual/synonym queries in \`queries\` for Reciprocal Rank Fusion on distant topics.`,
-              `- Call \`ember_list_episodes()\` to scan high-level 8-turn thematic chapters across the archived conversation.`,
-              `- Call \`ember_get_fact_ledger(query?)\` to verify authoritative tracked entities, rules, or user-pinned facts.`,
-              `- Call \`ember_read_turn_window(turn_number, radius)\` to inspect exact verbatim turns around a hit.`,
-              `For self-contained questions answerable from the recent turns below, skip memory tools and answer directly.`,
-            ].join("\n")
-          : "";
+        // Always include compact Canonical Fact Ledger (~350 tok) + last 3 archived Episode cues (~120 tok)
+        // so quick conversational/roleplay turns never lose ambient scene/world continuity even without a tool call!
+        const ambientLedger = toolsActive ? idx.formatFactLedger(Math.min(1600, Math.floor(budgetTokens * 0.22)), queryText) : "";
+        const recentEps = hasEvictedHistory ? idx.buildEpisodes(firstHotTurnIdx, 12).slice(-3) : [];
+        const epLines = recentEps.map((e) => `  • Ep ${e.episodeId} (turns ${e.turnRange}): [${e.themes.slice(0, 5).join(", ")}] ${e.preview}`);
+
+        const manifestLines = [];
+        if (toolsActive) {
+          manifestLines.push(`[EMBER v5 ON-DEMAND MEMORY TOOLS ACTIVE]`);
+          manifestLines.push(
+            `Earlier conversation turns 1–${firstHotTurnIdx} (${stats.numPages.toLocaleString()} INT8 concept pages, ${stats.numFacts} tracked facts) are archived in Ember v5 instead of pre-loaded verbatim.`
+          );
+          if (ambientLedger) {
+            manifestLines.push(`\n[CANONICAL WORLD-STATE LEDGER — Authoritative canon]\n${ambientLedger}`);
+          }
+          if (epLines.length > 0) {
+            manifestLines.push(`\n[RECENT ARCHIVED EPISODES BEFORE ACTIVE WINDOW]\n${epLines.join("\n")}`);
+          }
+          manifestLines.push(
+            `\nUse your Ember tools whenever you need archived details — and batch complementary calls in PARALLEL in one round:`,
+            `- Call \`ember_search_memory(query, queries?)\` whenever the user references an earlier event, object, dinner/plan, name, quote, code, or callback not clearly explained in the active turns or ledger above (do NOT improvise conflicting facts!). Pass 2–4 conceptual/synonym queries in \`queries\` for Reciprocal Rank Fusion.`,
+            `- Call \`ember_scan_all_mentions(terms)\` for counting ('how many'), listing ('which all'), or checking every mention across the full archive (~900 tok for 28 snippets).`,
+            `- Call \`ember_list_episodes()\` to browse all archived chapters, \`ember_get_fact_ledger(query?)\` for full canon facts, or \`ember_read_turn_window(turn_number, radius)\` to inspect verbatim turns.`,
+            `For replies completely grounded in the active turns & ledger above, answer directly without extra tool calls.`
+          );
+        }
+        const emberManifest = manifestLines.join("\n");
         if (!previewOnly && hasEvictedHistory) {
           this.scheduleBackgroundNeuralIndex(session, settings);
         }
@@ -2360,12 +2378,12 @@
           hotTurnCount: hotTurns.length,
           evictedTurnCount: firstHotTurnIdx,
           memoryBlockTokens,
-          ledgerTokens: 0,
+          ledgerTokens: estimateTokens(ambientLedger),
           retrievedCount: 0,
           originAnchorCount: 0,
           queryMs: performance.now() - tStart,
           totalMs: performance.now() - tStart,
-          ledgerText: "",
+          ledgerText: ambientLedger,
           retrievedHits: [],
           originAnchors: [],
           toolCalls: [],
