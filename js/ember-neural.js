@@ -590,8 +590,10 @@
           if (onProgress) onProgress({ stage: "Checking browser cache…", pct: 2 });
           const buf = await this._fetchWithCache(this.modelUrl, onProgress);
           if (onProgress) onProgress({ stage: "Parsing EMBV4Q81 weights…", pct: 86 });
+          await new Promise((r) => setTimeout(r, 0)); // Yield to keep UI 60fps
           this._parseBuffer(buf);
-          if (onProgress) onProgress({ stage: "Initializing WebGPU shaders…", pct: 92 });
+          if (onProgress) onProgress({ stage: "Compiling WebGPU shaders…", pct: 92 });
+          await new Promise((r) => setTimeout(r, 0));
           await this._initWebGPU();
           this.loaded = true;
           this.lastError = null;
@@ -745,17 +747,20 @@
 
         const mod = device.createShaderModule({ code: WGSL_EMBER_V4_KERNELS });
         const mkPipe = (entryPoint) =>
-          device.createComputePipeline({ layout: "auto", compute: { module: mod, entryPoint } });
+          typeof device.createComputePipelineAsync === "function"
+            ? device.createComputePipelineAsync({ layout: "auto", compute: { module: mod, entryPoint } })
+            : Promise.resolve(device.createComputePipeline({ layout: "auto", compute: { module: mod, entryPoint } }));
 
-        this.pipelines = {
-          rmsnorm: mkPipe("k_rmsnorm"),
-          monarchR: mkPipe("k_monarch_r_perm"),
-          monarchL: mkPipe("k_monarch_l"),
-          rope: mkPipe("k_rope"),
-          mha: mkPipe("k_causal_mha"),
-          swiglu: mkPipe("k_swiglu"),
-          dense: mkPipe("k_dense_int8"),
-        };
+        const [rmsnorm, monarchR, monarchL, rope, mha, swiglu, dense] = await Promise.all([
+          mkPipe("k_rmsnorm"),
+          mkPipe("k_monarch_r_perm"),
+          mkPipe("k_monarch_l"),
+          mkPipe("k_rope"),
+          mkPipe("k_causal_mha"),
+          mkPipe("k_swiglu"),
+          mkPipe("k_dense_int8"),
+        ]);
+        this.pipelines = { rmsnorm, monarchR, monarchL, rope, mha, swiglu, dense };
 
         const U = global.GPUBufferUsage;
         const uploadBuf = (typedArr) => {

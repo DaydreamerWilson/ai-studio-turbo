@@ -1585,9 +1585,6 @@ for await (const chunk of response) {
       store.settings.emberEnabled = emberEnabledToggle.checked;
       store.savePrefs();
       syncSettingsUI();
-      if (store.settings.emberEnabled && (store.settings.emberMode || "ember-v4-webgpu") === "ember-v4-webgpu") {
-        loadEmberNeuralEncoder(false);
-      }
       showToast(store.settings.emberEnabled ? "Ember v5 Memory enabled" : "Ember v5 Memory disabled (sending full context)");
     });
 
@@ -1761,16 +1758,10 @@ for await (const chunk of response) {
       );
     });
 
-    // Warm-initialize WebGPU adapter & Ember v5 Neural INT8 encoder in the background without blocking first paint
+    // Warm-initialize WebGPU adapter in the background without blocking first paint
+    // (Keep Ember v5 53.6 MiB download strictly lazy: triggers when user selects Neural mode, clicks Load, or overflows a long chat)
     if (EmberMemory && store.settings.emberWebGPU !== false) {
       EmberMemory.initWebGPU().then(updateEmberWebGPUChip);
-    }
-    if (store.settings.emberEnabled && (store.settings.emberMode || "ember-v4-webgpu") === "ember-v4-webgpu") {
-      setTimeout(() => {
-        if (store.settings.emberEnabled && (store.settings.emberMode || "ember-v4-webgpu") === "ember-v4-webgpu") {
-          loadEmberNeuralEncoder(false);
-        }
-      }, 400);
     }
 
     emberCudaUrlInput.addEventListener("input", () => {
