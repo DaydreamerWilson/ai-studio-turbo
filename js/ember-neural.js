@@ -486,6 +486,7 @@
           sharedGpuState = { device: null, adapterName: "", error: "WebGPU device lost" };
           sharedGpuPromise = null;
           if (AIStudio.EmberNeural) AIStudio.EmberNeural._onDeviceLost();
+          if (AIStudio.SparkNeural) AIStudio.SparkNeural._onDeviceLost();
         });
         sharedGpuState = { device, adapterName, error: null };
         return sharedGpuState;

@@ -40,7 +40,7 @@
     emberHotTurns: 4,
     emberTopK: 4,
     emberExpandNeighbors: 2,
-    emberMode: "ember-v4-webgpu",
+    emberMode: "spark-v3-webgpu",
     emberWebGPU: true,
     emberCudaUrl: "http://127.0.0.1:8787",
   };

@@ -998,11 +998,12 @@
     }
 
     // Targeted neural encoding of specific candidate page indices (non-blocking, persistent-cached, time-budgeted!)
-    async encodeNeuralPages(pageIndices, useWebGPU = true, signal = null, onProgress = null, budgetOpts = null) {
-      const neural = AIStudio.EmberNeural;
+    async encodeNeuralPages(pageIndices, useWebGPU = true, signal = null, onProgress = null, budgetOpts = null, neuralOverride = null) {
+      const neural = neuralOverride || AIStudio.EmberNeural;
       if (!neural || !neural.loaded) return 0;
+      const isSpark = neural === AIStudio.SparkNeural;
       const targetDim = this._ensureNeuralDenseSpace(neural);
-      const dSem = targetDim - neural.cfg.meta_dims;
+      const dSem = targetDim - (neural.cfg.meta_dims || 0);
       const maxMs = budgetOpts && budgetOpts.maxMs > 0 ? budgetOpts.maxMs : 0;
       const maxNewPages = budgetOpts && budgetOpts.maxNewPages > 0 ? budgetOpts.maxNewPages : Infinity;
       const tBudgetStart = performance.now();
@@ -1062,7 +1063,10 @@
           attachDense(pg, memHit.q, memHit.scale);
           continue;
         }
-        const z = await neural.encodeText(pg.text, useWebGPU);
+        const prevCtx = isSpark && pg.id > 0 ? this.pages[pg.id - 1]?.text || null : null;
+        const z = isSpark
+          ? await neural.encodeText(pg.text, useWebGPU, prevCtx)
+          : await neural.encodeText(pg.text, useWebGPU);
         if (signal?.aborted) break;
         semPad.fill(0);
         semPad.set(z.subarray(0, dSem), 0);
@@ -1192,11 +1196,11 @@
       return out;
     }
 
-    async encodeNeuralQuery(queryText, useWebGPU = true) {
-      const neural = AIStudio.EmberNeural;
+    async encodeNeuralQuery(queryText, useWebGPU = true, neuralOverride = null) {
+      const neural = neuralOverride || AIStudio.EmberNeural;
       if (!neural || !neural.loaded) return null;
       const targetDim = neural.cfg.d_model;
-      const dSem = targetDim - neural.cfg.meta_dims;
+      const dSem = targetDim - (neural.cfg.meta_dims || 0);
       const z = await neural.encodeText(queryText, useWebGPU);
       const qVec = new Float32Array(targetDim);
       const encodedPages = this.neuralEncodedCount;
@@ -1751,6 +1755,17 @@
       }
     }
 
+    _getNeuralRuntime(mode) {
+      const m = mode || "spark-v3-webgpu";
+      if (m === "spark-v3-webgpu" && AIStudio.SparkNeural) {
+        return { runtime: AIStudio.SparkNeural, name: "Ember v6.2 + Spark v3.1 INT8" };
+      }
+      if (m === "ember-v4-webgpu" && AIStudio.EmberNeural) {
+        return { runtime: AIStudio.EmberNeural, name: "Ember v5 Neural INT8" };
+      }
+      return null;
+    }
+
     /**
      * Background idle neural indexer: quietly pre-encodes ALL pages (NO lexical gate!) into IndexedDB
      * while the user reads or types, so distant zero-word-overlap semantic search scans 100% of history
@@ -1758,26 +1773,29 @@
      */
     scheduleBackgroundNeuralIndex(session, settings, onProgress = null) {
       if (!session || !settings?.emberEnabled) return;
-      if ((settings.emberMode || "ember-v4-webgpu") !== "ember-v4-webgpu") return;
-      const neural = AIStudio.EmberNeural;
-      if (!neural || !neural.loaded) return;
+      const mode = settings.emberMode || "spark-v3-webgpu";
+      const nInfo = this._getNeuralRuntime(mode);
+      if (!nInfo || !nInfo.runtime.loaded) return;
+      const neural = nInfo.runtime;
 
       const idx = this.getIndex(session);
       if (idx.pages.length === 0) return;
-      if (this._bgIndexRunning && this._bgIndexSessionId === session.id) return;
+      if (this._bgIndexRunning && this._bgIndexSessionId === session.id && this._bgIndexMode === mode) return;
 
       this._bgIndexRunning = true;
       this._bgIndexSessionId = session.id;
+      this._bgIndexMode = mode;
       const useGpu = settings.emberWebGPU !== false;
       const isMobile = this.isMobileDevice();
 
       const step = async () => {
         try {
-          if (!this._bgIndexRunning || this._bgIndexSessionId !== session.id) return;
-          if (!AIStudio.EmberNeural || !AIStudio.EmberNeural.loaded) {
+          if (!this._bgIndexRunning || this._bgIndexSessionId !== session.id || this._bgIndexMode !== mode) return;
+          if (!neural || !neural.loaded) {
             this._bgIndexRunning = false;
             return;
           }
+          idx._ensureNeuralDenseSpace(neural);
           // Find next batch of unencoded pages (oldest first so evicted history is always 100% covered!)
           const pending = [];
           const batchCap = isMobile ? 2 : 6;
@@ -1792,7 +1810,7 @@
           await idx.encodeNeuralPages(pending, useGpu, null, null, {
             maxMs: isMobile ? 220 : 400,
             maxNewPages: batchCap,
-          });
+          }, neural);
           if (onProgress) {
             onProgress({ done: idx.neuralEncodedCount, total: idx.pages.length, idleComplete: false });
           }
@@ -1923,7 +1941,7 @@
       const idx = this.getIndex(session);
       const turns = (session.turns || []).filter((t) => !t.streaming && (t.content || "").trim().length > 0);
       const excludeMinTurn = firstHotTurnIdx !== null ? firstHotTurnIdx : turns.length;
-      const mode = settings.emberMode || "ember-v4-webgpu";
+      const mode = settings.emberMode || "spark-v3-webgpu";
       const useGpu = settings.emberWebGPU !== false;
 
       if (name === "ember_get_fact_ledger") {
@@ -2100,12 +2118,15 @@
       let ledgerText = "";
       const denseQueryVecs = [];
 
-      if (mode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
+      const toolNeural = this._getNeuralRuntime(mode);
+      if (toolNeural) {
+        const neural = toolNeural.runtime;
         try {
-          if (!AIStudio.EmberNeural.loaded && !AIStudio.EmberNeural.lastError) {
-            await AIStudio.EmberNeural.load();
+          if (!neural.loaded && !neural.lastError) {
+            await neural.load();
           }
-          if (AIStudio.EmberNeural.loaded) {
+          if (neural.loaded) {
+            idx._ensureNeuralDenseSpace(neural);
             // Hydrate IndexedDB cache for ALL archived pages first (0 neural passes), then time-budget JIT encode
             // ONLY a small slice so mobile stays <350 ms while background indexer covers the rest with NO lexical gate!
             const allArchived = [];
@@ -2119,21 +2140,21 @@
               await idx.encodeNeuralPages(jitIds, useGpu, signal, null, {
                 maxMs: isMobile ? 320 : 600,
                 maxNewPages: isMobile ? 2 : 6,
-              });
+              }, neural);
               this.scheduleBackgroundNeuralIndex(session, settings);
             }
             if (idx.neuralEncodedCount > 0) {
               for (const q of queryList) {
                 if (signal?.aborted) break;
-                const v = await idx.encodeNeuralQuery(q, useGpu);
+                const v = await idx.encodeNeuralQuery(q, useGpu, neural);
                 denseQueryVecs.push(v);
               }
             }
             if (denseQueryVecs.length > 0 && denseQueryVecs[0]) {
-              const nst = AIStudio.EmberNeural.getStatus();
+              const nst = neural.getStatus();
               backendUsed = nst.gpuReady && useGpu
-                ? `Ember v5 Neural INT8 (${nst.adapterName || "WebGPU"})`
-                : "Ember v5 Neural INT8 (CPU)";
+                ? `${toolNeural.name} (${nst.adapterName || "WebGPU"})`
+                : `${toolNeural.name} (CPU)`;
             }
           }
         } catch {
@@ -2269,7 +2290,7 @@
       const hotTurnsCount = Math.max(1, Number(settings.emberHotTurns || 4));
       const topK = Math.max(1, Number(settings.emberTopK || 4));
       const expandN = Math.max(0, Number(settings.emberExpandNeighbors ?? 2));
-      const mode = settings.emberMode || "ember-v4-webgpu";
+      const mode = settings.emberMode || "spark-v3-webgpu";
       const deliveryMode = this.resolveDeliveryMode(settings);
 
       // Token-aware Hot Window: keep at least `hotTurnsCount` recent turns, AND keep absorbing
@@ -2352,11 +2373,12 @@
         const savingsRatio = sentTokens > 0 && fullTokens > sentTokens ? fullTokens / sentTokens : 1.0;
 
         let backendLabel = "On-Demand Tool";
-        if (mode === "ember-v4-webgpu") {
-          const nst = AIStudio.EmberNeural?.getStatus?.();
+        const nTool = this._getNeuralRuntime(mode);
+        if (nTool) {
+          const nst = nTool.runtime?.getStatus?.();
           backendLabel = nst?.loaded
-            ? `On-Demand Tool · Ember v5 INT8 (${nst.gpuReady && settings.emberWebGPU !== false ? "WebGPU" : "CPU"})`
-            : "On-Demand Tool · Ember v5 INT8";
+            ? `On-Demand Tool · ${nTool.name} (${nst.gpuReady && settings.emberWebGPU !== false ? "WebGPU" : "CPU"})`
+            : `On-Demand Tool · ${nTool.name}`;
         } else if (mode === "local-cuda") {
           backendLabel = "On-Demand Tool · Local CUDA";
         } else if (mode === "gemini") {
@@ -2406,35 +2428,38 @@
       let cudaLedger = "";
       let denseQueryVec = null;
 
-      if (hasEvictedHistory && mode === "ember-v4-webgpu" && AIStudio.EmberNeural) {
+      const nativeNeural = this._getNeuralRuntime(mode);
+      if (hasEvictedHistory && nativeNeural) {
+        const neural = nativeNeural.runtime;
         try {
           const useGpu = settings.emberWebGPU !== false;
           const isMobile = this.isMobileDevice();
-          if (!previewOnly && !AIStudio.EmberNeural.loaded && !AIStudio.EmberNeural.lastError) {
-            await AIStudio.EmberNeural.load();
+          if (!previewOnly && !neural.loaded && !neural.lastError) {
+            await neural.load();
           }
-          if (AIStudio.EmberNeural.loaded) {
+          if (neural.loaded) {
+            idx._ensureNeuralDenseSpace(neural);
             if (!previewOnly) {
               // Time-budgeted JIT slice (<320ms mobile / <600ms desktop) + background full-index pre-encoding (zero lexical gate!)
               const cands = idx.getTopCandidatePageIds(queryText, isMobile ? 4 : 8, firstHotTurnIdx);
               await idx.encodeNeuralPages(cands, useGpu, signal, null, {
                 maxMs: isMobile ? 320 : 600,
                 maxNewPages: isMobile ? 2 : 6,
-              });
+              }, neural);
               this.scheduleBackgroundNeuralIndex(session, settings);
             }
             if (idx.neuralEncodedCount > 0) {
-              denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu);
+              denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu, neural);
             }
             if (denseQueryVec) {
-              const nst = AIStudio.EmberNeural.getStatus();
+              const nst = neural.getStatus();
               backendUsed = nst.gpuReady && useGpu
-                ? `Ember v5 Neural INT8 (${nst.adapterName || "WebGPU"})`
-                : "Ember v5 Neural INT8 (CPU)";
+                ? `${nativeNeural.name} (${nst.adapterName || "WebGPU"})`
+                : `${nativeNeural.name} (CPU)`;
             }
           }
         } catch {
-          backendUsed = "Hybrid Local INT8 (Ember v5 model unavailable)";
+          backendUsed = `Hybrid Local INT8 (${nativeNeural.name} unavailable)`;
         }
       } else if (hasEvictedHistory && !previewOnly && mode === "local-cuda") {
         try {
