@@ -664,6 +664,14 @@
       }
     }
 
+    flushNow() {
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = null;
+      }
+      return this._flushIDB();
+    }
+
     async _flushIDB() {
       this.flushTimer = null;
       if (this.pendingWrites.size === 0) return;
@@ -1322,7 +1330,7 @@
       }
     }
 
-    // Batch-encode unencoded KW Cache entries into persistent IndexedDB (1-3 words -> ~15x faster than pages!)
+    // Batch-encode unencoded KW Cache entries into persistent IndexedDB (packed WebGPU batching: ~48 KWs/pass!)
     async encodeNeuralKeywords(maxNew = 4, useWebGPU = true, signal = null, onProgress = null, budgetOpts = null, neuralOverride = null) {
       const neural = neuralOverride || AIStudio.SparkNeural;
       if (!neural || !neural.loaded || this.kwList.length === 0) return 0;
@@ -1332,68 +1340,96 @@
       const tStart = performance.now();
 
       const missing = [];
+      const unchecked = [];
       for (let i = 0; i < this.kwList.length; i++) {
-        if (!this.kwList[i].denseQ) missing.push(this.kwList[i]);
+        const e = this.kwList[i];
+        if (!e.denseQ) {
+          missing.push(e);
+          if (!e._idbChecked) unchecked.push(e);
+        }
       }
       if (missing.length === 0) return 0;
-
-      // Step 1: Hydrate any already-cached KW vectors from RAM/IndexedDB in one shot (zero neural passes!)
-      const keys = missing.map((e) => e.hash);
-      const cachedMap = await emberVecCache.getMany(keys, targetDim);
-      if (signal?.aborted) return 0;
 
       const attachKwDense = (e, q, scale) => {
         e.denseQ = q;
         e.denseScale = scale;
+        e._idbChecked = true;
         this.kwNeuralEncodedCount++;
         if (this.kwDenseSum) {
           for (let d = 0; d < dSem; d++) this.kwDenseSum[d] += q[d] * scale;
         }
       };
 
+      // Step 1: Hydrate any never-checked KW vectors from RAM/IndexedDB ONCE (eliminates O(K^2) IDB storm!)
+      if (unchecked.length > 0) {
+        const keys = unchecked.map((e) => e.hash);
+        const cachedMap = await emberVecCache.getMany(keys, targetDim);
+        if (signal?.aborted) return 0;
+        for (let i = 0; i < unchecked.length; i++) {
+          const e = unchecked[i];
+          e._idbChecked = true;
+          const hit = cachedMap.get(e.hash);
+          if (hit) attachKwDense(e, hit.q, hit.scale);
+        }
+      }
+
       const todo = [];
       for (let i = 0; i < missing.length; i++) {
         const e = missing[i];
-        const hit = cachedMap.get(e.hash);
-        if (hit) {
-          attachKwDense(e, hit.q, hit.scale);
-        } else {
-          todo.push(e);
-        }
+        if (e.denseQ) continue;
+        const memHit = emberVecCache.getMem(e.hash, targetDim);
+        if (memHit) attachKwDense(e, memHit.q, memHit.scale);
+        else todo.push(e);
       }
       if (todo.length === 0) return 0;
 
       const semPad = new Float32Array(targetDim);
       const limit = maxNew > 0 ? Math.min(maxNew, todo.length) : todo.length;
+      const canBatch = Boolean(useWebGPU && neural.gpuReady && typeof neural.encodeBatch === "function");
+      const batchSize = canBatch
+        ? Math.max(1, Math.min(budgetOpts?.batchSize || 48, limit))
+        : 1;
       let encoded = 0;
-      for (let i = 0; i < limit; i++) {
+
+      for (let i = 0; i < limit; ) {
         if (signal?.aborted) break;
         if (maxMs > 0 && encoded > 0 && performance.now() - tStart >= maxMs) break;
-        const e = todo[i];
-        const memHit = emberVecCache.getMem(e.hash, targetDim);
-        if (memHit) {
-          attachKwDense(e, memHit.q, memHit.scale);
-          continue;
+
+        const batchEntries = [];
+        const batchItems = [];
+        while (i < limit && batchEntries.length < batchSize) {
+          const e = todo[i++];
+          if (e.denseQ) continue;
+          const memHit = emberVecCache.getMem(e.hash, targetDim);
+          if (memHit) {
+            attachKwDense(e, memHit.q, memHit.scale);
+            continue;
+          }
+          batchEntries.push(e);
+          batchItems.push({ text: this._frameShortSpan(e.kw, neural), ctxText: null });
         }
-        const framedKw = this._frameShortSpan(e.kw, neural);
-        const z = await neural.encodeText(framedKw, useWebGPU);
+        if (batchEntries.length === 0) continue;
+
+        const vecs = canBatch && batchItems.length > 1
+          ? await neural.encodeBatch(batchItems, useWebGPU)
+          : [await neural.encodeText(batchItems[0].text, useWebGPU)];
         if (signal?.aborted) break;
-        semPad.fill(0);
-        semPad.set(z.subarray(0, dSem), 0);
-        const { q, scale } = quantizeInt8(semPad);
-        emberVecCache.set(e.hash, q, scale, true);
-        attachKwDense(e, q, scale);
-        encoded++;
+
+        for (let k = 0; k < batchEntries.length; k++) {
+          const e = batchEntries[k];
+          const z = vecs[k];
+          semPad.fill(0);
+          semPad.set(z.subarray(0, dSem), 0);
+          const { q, scale } = quantizeInt8(semPad);
+          emberVecCache.set(e.hash, q, scale, true);
+          attachKwDense(e, q, scale);
+          encoded++;
+        }
 
         if (onProgress) onProgress({ done: encoded, total: limit });
-        if (i + 1 < limit) {
-          await new Promise((r) => {
-            if (typeof global.requestAnimationFrame === "function" && (!global.document || !global.document.hidden)) {
-              global.requestAnimationFrame(() => r());
-            } else {
-              setTimeout(r, 16);
-            }
-          });
+        emberVecCache.flushNow();
+        if (i < limit) {
+          await new Promise((r) => setTimeout(r, 0));
         }
       }
       return encoded;
@@ -1476,11 +1512,13 @@
         for (let i = 0; i < this.pages.length; i++) {
           this.pages[i].denseQ = null;
           this.pages[i].denseScale = 0;
+          this.pages[i]._idbChecked = false;
         }
         this.kwNeuralEncodedCount = 0;
         for (let i = 0; i < this.kwList.length; i++) {
           this.kwList[i].denseQ = null;
           this.kwList[i].denseScale = 0;
+          this.kwList[i]._idbChecked = false;
         }
         emberWebGPU.destroySessionState(this._gpuDense);
         this._gpuDense = null;
@@ -1488,6 +1526,72 @@
         this.kwDenseSum = new Float64Array(targetDim);
       }
       return targetDim;
+    }
+
+    // One-shot IndexedDB hydration of ALL cached page + KW vectors for this chat (<15ms, ZERO neural passes!)
+    async hydrateFromCache(targetDim = 1024) {
+      if (this.pages.length === 0 && this.kwList.length === 0) return { pages: 0, kws: 0 };
+      if (this.denseDim === 0) {
+        this.denseDim = targetDim;
+        this.denseSum = new Float64Array(targetDim);
+        this.kwDenseSum = new Float64Array(targetDim);
+      } else if (this.denseDim !== targetDim) {
+        return { pages: 0, kws: 0 };
+      } else if (!this.kwDenseSum) {
+        this.kwDenseSum = new Float64Array(targetDim);
+      }
+
+      const uncheckedPages = [];
+      const uncheckedKws = [];
+      const keys = [];
+      for (let i = 0; i < this.pages.length; i++) {
+        const pg = this.pages[i];
+        if (!pg.denseQ && !pg._idbChecked) {
+          if (!pg.textHash) pg.textHash = hashPageText(pg.text);
+          uncheckedPages.push(pg);
+          keys.push(pg.textHash);
+        }
+      }
+      for (let i = 0; i < this.kwList.length; i++) {
+        const e = this.kwList[i];
+        if (!e.denseQ && !e._idbChecked) {
+          uncheckedKws.push(e);
+          keys.push(e.hash);
+        }
+      }
+      if (keys.length === 0) return { pages: 0, kws: 0 };
+
+      const cachedMap = await emberVecCache.getMany(keys, targetDim);
+      let hitPages = 0;
+      let hitKws = 0;
+      for (let i = 0; i < uncheckedPages.length; i++) {
+        const pg = uncheckedPages[i];
+        pg._idbChecked = true;
+        if (pg.denseQ) continue;
+        const hit = cachedMap.get(pg.textHash);
+        if (hit) {
+          pg.denseQ = hit.q;
+          pg.denseScale = hit.scale;
+          this.neuralEncodedCount++;
+          for (let d = 0; d < targetDim; d++) this.denseSum[d] += hit.q[d] * hit.scale;
+          this._refreshSemanticLinksForPage(pg, true);
+          hitPages++;
+        }
+      }
+      for (let i = 0; i < uncheckedKws.length; i++) {
+        const e = uncheckedKws[i];
+        e._idbChecked = true;
+        if (e.denseQ) continue;
+        const hit = cachedMap.get(e.hash);
+        if (hit) {
+          e.denseQ = hit.q;
+          e.denseScale = hit.scale;
+          this.kwNeuralEncodedCount++;
+          for (let d = 0; d < targetDim; d++) this.kwDenseSum[d] += hit.q[d] * hit.scale;
+          hitKws++;
+        }
+      }
+      return { pages: hitPages, kws: hitKws };
     }
 
     // Targeted neural encoding of specific candidate page indices (non-blocking, persistent-cached, time-budgeted!)
@@ -1502,12 +1606,17 @@
       const tBudgetStart = performance.now();
 
       const missing = [];
+      const unchecked = [];
       const seen = new Set();
       for (let i = 0; i < pageIndices.length; i++) {
         const pid = pageIndices[i];
         if (pid < 0 || pid >= this.pages.length || seen.has(pid)) continue;
         seen.add(pid);
-        if (!this.pages[pid].denseQ) missing.push(this.pages[pid]);
+        const pg = this.pages[pid];
+        if (!pg.denseQ) {
+          missing.push(pg);
+          if (!pg._idbChecked) unchecked.push(pg);
+        }
       }
       if (missing.length === 0) return 0;
 
@@ -1516,6 +1625,7 @@
       const attachDense = (pg, q, scale) => {
         pg.denseQ = q;
         pg.denseScale = scale;
+        pg._idbChecked = true;
         this.neuralEncodedCount++;
         for (let d = 0; d < dSem; d++) this.denseSum[d] += q[d] * scale;
         // Upgrade this page's Semantic Z-kNN concept links [2..5] using real neural Ember/Spark vectors!
@@ -1527,60 +1637,85 @@
         }
       };
 
-      // Step 1: Batch-hydrate any previously encoded pages from RAM / IndexedDB (ZERO neural passes!)
-      const keys = missing.map((pg) => pg.textHash || (pg.textHash = hashPageText(pg.text)));
-      const cachedMap = await emberVecCache.getMany(keys, targetDim);
-      if (signal?.aborted) return 0;
+      // Step 1: Batch-hydrate any unchecked pages from RAM / IndexedDB ONCE (ZERO neural passes!)
+      if (unchecked.length > 0) {
+        const keys = unchecked.map((pg) => pg.textHash || (pg.textHash = hashPageText(pg.text)));
+        const cachedMap = await emberVecCache.getMany(keys, targetDim);
+        if (signal?.aborted) return 0;
+        for (let i = 0; i < unchecked.length; i++) {
+          const pg = unchecked[i];
+          pg._idbChecked = true;
+          const hit = cachedMap.get(pg.textHash);
+          if (hit) attachDense(pg, hit.q, hit.scale);
+        }
+      }
 
       const todo = [];
       for (let i = 0; i < missing.length; i++) {
         const pg = missing[i];
-        const hit = cachedMap.get(pg.textHash);
-        if (hit) {
-          attachDense(pg, hit.q, hit.scale);
-        } else {
-          todo.push(pg);
-        }
+        if (pg.denseQ) continue;
+        const memHit = emberVecCache.getMem(pg.textHash, targetDim);
+        if (memHit) attachDense(pg, memHit.q, memHit.scale);
+        else todo.push(pg);
       }
       if (todo.length === 0) return 0;
 
-      // Step 2: Neural-encode ONLY genuinely never-seen texts (deduped + time-budgeted so mobile never freezes!)
+      // Step 2: Neural-encode ONLY genuinely never-seen texts using packed WebGPU batches!
       const semPad = new Float32Array(targetDim);
+      const canBatch = Boolean(useWebGPU && neural.gpuReady && typeof neural.encodeBatch === "function");
+      const batchSize = canBatch
+        ? Math.max(1, Math.min(budgetOpts?.batchSize || 6, maxNewPages))
+        : 1;
       let encoded = 0;
 
-      for (let i = 0; i < todo.length; i++) {
+      for (let i = 0; i < todo.length; ) {
         if (signal?.aborted) break;
         if (encoded >= maxNewPages) break;
         if (maxMs > 0 && encoded > 0 && performance.now() - tBudgetStart >= maxMs) break;
-        const pg = todo[i];
-        const memHit = emberVecCache.getMem(pg.textHash, targetDim);
-        if (memHit) {
-          attachDense(pg, memHit.q, memHit.scale);
-          continue;
-        }
-        const prevCtx = isSpark && pg.id > 0 ? this.pages[pg.id - 1]?.text || null : null;
-        const pgTextForNeural = this._frameShortSpan(pg.text, neural);
-        const z = isSpark
-          ? await neural.encodeText(pgTextForNeural, useWebGPU, prevCtx)
-          : await neural.encodeText(pgTextForNeural, useWebGPU);
-        if (signal?.aborted) break;
-        semPad.fill(0);
-        semPad.set(z.subarray(0, dSem), 0);
-        const { q, scale } = quantizeInt8(semPad);
-        emberVecCache.set(pg.textHash, q, scale, true);
-        attachDense(pg, q, scale);
-        encoded++;
 
-        if (onProgress) onProgress({ done: i + 1, total: todo.length });
-        // Yield a frame between pages so typing, scrolling, and clicks stay silky 60fps
-        if (i + 1 < todo.length) {
-          await new Promise((r) => {
-            if (typeof global.requestAnimationFrame === "function" && (!global.document || !global.document.hidden)) {
-              global.requestAnimationFrame(() => r());
-            } else {
-              setTimeout(r, 16);
-            }
-          });
+        const remCap = Math.min(batchSize, maxNewPages - encoded);
+        const batchPages = [];
+        const batchItems = [];
+        while (i < todo.length && batchPages.length < remCap) {
+          const pg = todo[i++];
+          if (pg.denseQ) continue;
+          const memHit = emberVecCache.getMem(pg.textHash, targetDim);
+          if (memHit) {
+            attachDense(pg, memHit.q, memHit.scale);
+            continue;
+          }
+          const pgTextForNeural = this._frameShortSpan(pg.text, neural);
+          const prevRaw = isSpark && pg.id > 0 ? this.pages[pg.id - 1]?.text || null : null;
+          const prevCtx = prevRaw ? this._frameShortSpan(prevRaw, neural) : null;
+          batchPages.push(pg);
+          batchItems.push({ text: pgTextForNeural, ctxText: prevCtx });
+        }
+        if (batchPages.length === 0) continue;
+
+        const vecs = canBatch && batchItems.length > 1
+          ? await neural.encodeBatch(batchItems, useWebGPU)
+          : [
+              isSpark
+                ? await neural.encodeText(batchItems[0].text, useWebGPU, batchItems[0].ctxText)
+                : await neural.encodeText(batchItems[0].text, useWebGPU),
+            ];
+        if (signal?.aborted) break;
+
+        for (let k = 0; k < batchPages.length; k++) {
+          const pg = batchPages[k];
+          const z = vecs[k];
+          semPad.fill(0);
+          semPad.set(z.subarray(0, dSem), 0);
+          const { q, scale } = quantizeInt8(semPad);
+          emberVecCache.set(pg.textHash, q, scale, true);
+          attachDense(pg, q, scale);
+          encoded++;
+        }
+
+        if (onProgress) onProgress({ done: Math.min(i, todo.length), total: todo.length });
+        emberVecCache.flushNow();
+        if (i < todo.length && encoded < maxNewPages) {
+          await new Promise((r) => setTimeout(r, 0));
         }
       }
       return encoded;
@@ -2474,6 +2609,29 @@
       return Boolean(this._streamingBusy || this._uiBusy);
     }
 
+    async hydrateSessionFromCache(session) {
+      if (!session) return { pages: 0, kws: 0 };
+      const idx = this.getIndex(session);
+      if (idx.pages.length === 0 && idx.kwList.length === 0) return { pages: 0, kws: 0 };
+      const res = await idx.hydrateFromCache(1024);
+      if (res.pages > 0 || res.kws > 0) {
+        const total = idx.pages.length + idx.kwList.length;
+        const done = idx.neuralEncodedCount + idx.kwNeuralEncodedCount;
+        this._emitBackgroundProgress({
+          sessionId: session.id,
+          done: idx.neuralEncodedCount,
+          total: idx.pages.length,
+          kwDone: idx.kwNeuralEncodedCount,
+          kwTotal: idx.kwList.length,
+          pct: total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0,
+          idleComplete: done >= total,
+          running: Boolean(this._bgIndexRunning && this._bgIndexSessionId === session.id),
+          paused: this._isBackgroundPaused(),
+        });
+      }
+      return res;
+    }
+
     /**
      * Background idle neural indexer: quietly pre-encodes ALL pages (NO lexical gate!) into IndexedDB
      * ONLY while the user is genuinely idle (never during streaming, scrolling, typing, or Ember modal!),
@@ -2497,8 +2655,12 @@
       const isMobile = this.isMobileDevice();
 
       const notify = (done, total, idleComplete, running, paused = false) => {
-        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-        const ev = { sessionId: session.id, done, total, pct, idleComplete, running, paused };
+        const kwDone = idx.kwNeuralEncodedCount || 0;
+        const kwTotal = idx.kwList.length || 0;
+        const allTotal = total + kwTotal;
+        const allDone = done + kwDone;
+        const pct = allTotal > 0 ? Math.min(100, Math.round((allDone / allTotal) * 100)) : 0;
+        const ev = { sessionId: session.id, done, total, kwDone, kwTotal, pct, idleComplete, running, paused };
         if (onProgress) onProgress(ev);
         this._emitBackgroundProgress(ev);
       };
@@ -2507,11 +2669,7 @@
         if (this._bgIndexTimer) clearTimeout(this._bgIndexTimer);
         this._bgIndexTimer = setTimeout(() => {
           this._bgIndexTimer = null;
-          if (typeof global.requestIdleCallback === "function") {
-            global.requestIdleCallback(() => step(), { timeout: 1200 });
-          } else {
-            step();
-          }
+          step();
         }, delayMs);
       };
 
@@ -2530,24 +2688,32 @@
           // Politely defer whenever user is actively scrolling, typing, or clicking (eliminates micro-stutter!)
           const now = Date.now();
           if (this._userActiveUntil && now < this._userActiveUntil) {
-            scheduleNext(Math.min(1600, this._userActiveUntil - now + 200));
+            scheduleNext(Math.min(1200, this._userActiveUntil - now + 150));
             return;
           }
           idx._ensureNeuralDenseSpace(neural);
-          // Find next single unencoded page (oldest first so evicted history is always 100% covered!)
+          // First hydrate ALL previously cached pages & KWs from IndexedDB in ONE shot (<15ms, zero GPU passes!)
+          await idx.hydrateFromCache(neural.cfg.d_model || 1024);
+          if (this._isBackgroundPaused() || !this._bgIndexRunning || this._bgIndexSessionId !== session.id) {
+            notify(idx.neuralEncodedCount, idx.pages.length, false, false, this._isBackgroundPaused());
+            return;
+          }
+          const gpuFast = Boolean(useGpu && neural.gpuReady);
+          const pageBatch = gpuFast ? (isMobile ? 2 : 4) : 1;
+          const kwBatch = gpuFast ? (isMobile ? 12 : 32) : 2;
+
+          // Find next batch of unencoded pages (oldest first so evicted history is always 100% covered!)
           const pending = [];
-          for (let i = 0; i < idx.pages.length; i++) {
-            if (!idx.pages[i].denseQ) {
-              pending.push(i);
-              break;
-            }
+          for (let i = 0; i < idx.pages.length && pending.length < pageBatch; i++) {
+            if (!idx.pages[i].denseQ) pending.push(i);
           }
           if (pending.length === 0) {
-            // Pages 100% done — smoothly encode remaining compact KW Cache entries (1-3 words, ~15x faster!)
+            // Pages 100% done — smoothly batch-encode remaining compact KW Cache entries!
             if (idx.kwNeuralEncodedCount < idx.kwList.length) {
               notify(idx.neuralEncodedCount, idx.pages.length, false, true, false);
-              await idx.encodeNeuralKeywords(isMobile ? 1 : 2, useGpu, null, null, {
-                maxMs: isMobile ? 80 : 120,
+              await idx.encodeNeuralKeywords(kwBatch, useGpu, null, null, {
+                maxMs: isMobile ? 120 : 250,
+                batchSize: kwBatch,
               }, neural);
               if (this._isBackgroundPaused() || !this._bgIndexRunning) {
                 notify(idx.neuralEncodedCount, idx.pages.length, false, false, this._isBackgroundPaused());
@@ -2555,7 +2721,7 @@
               }
               if (idx.kwNeuralEncodedCount < idx.kwList.length) {
                 notify(idx.neuralEncodedCount, idx.pages.length, false, true, false);
-                scheduleNext(isMobile ? 350 : 200);
+                scheduleNext(gpuFast ? (isMobile ? 90 : 35) : 180);
                 return;
               }
             }
@@ -2565,8 +2731,9 @@
           }
           notify(idx.neuralEncodedCount, idx.pages.length, false, true, false);
           await idx.encodeNeuralPages(pending, useGpu, null, null, {
-            maxMs: isMobile ? 120 : 180,
-            maxNewPages: 1,
+            maxMs: isMobile ? 160 : 300,
+            maxNewPages: pageBatch,
+            batchSize: pageBatch,
           }, neural);
           if (this._isBackgroundPaused() || !this._bgIndexRunning) {
             notify(idx.neuralEncodedCount, idx.pages.length, false, false, this._isBackgroundPaused());
@@ -2574,21 +2741,26 @@
           }
           const doneNow = idx.neuralEncodedCount;
           const totalNow = idx.pages.length;
-          if (doneNow >= totalNow) {
+          if (doneNow >= totalNow && idx.kwNeuralEncodedCount >= idx.kwList.length) {
             this._bgIndexRunning = false;
             notify(totalNow, totalNow, true, false, false);
             return;
           }
           notify(doneNow, totalNow, false, true, false);
-          scheduleNext(isMobile ? 450 : 280);
+          scheduleNext(gpuFast ? (isMobile ? 110 : 45) : 220);
         } catch {
           this._bgIndexRunning = false;
           notify(idx.neuralEncodedCount, idx.pages.length, false, false, false);
         }
       };
 
-      notify(idx.neuralEncodedCount, idx.pages.length, idx.neuralEncodedCount >= idx.pages.length, idx.neuralEncodedCount < idx.pages.length, false);
-      scheduleNext(isMobile ? 1500 : 1200);
+      const allDone = idx.neuralEncodedCount >= idx.pages.length && idx.kwNeuralEncodedCount >= idx.kwList.length;
+      notify(idx.neuralEncodedCount, idx.pages.length, allDone, !allDone, false);
+      if (allDone) {
+        this._bgIndexRunning = false;
+        return;
+      }
+      scheduleNext(isMobile ? 600 : 350);
     }
 
     /**

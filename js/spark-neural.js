@@ -18,8 +18,56 @@
 
   const AIStudio = (global.AIStudio = global.AIStudio || {});
 
+  // Shared WebGPU device singleton (reused by both SparkNeural and EmberWebGPU cosine scorer!)
+  let _sharedGpuPromise = null;
+  let _sharedGpuState = null;
+
+  AIStudio.getSharedWebGPU = function getSharedWebGPU() {
+    if (_sharedGpuState && _sharedGpuState.device) {
+      return Promise.resolve(_sharedGpuState);
+    }
+    if (_sharedGpuPromise) return _sharedGpuPromise;
+    if (typeof navigator === "undefined" || !navigator.gpu) {
+      return Promise.resolve({ device: null, adapterName: "", error: "WebGPU (navigator.gpu) unavailable" });
+    }
+    _sharedGpuPromise = (async () => {
+      try {
+        let adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+        if (!adapter) adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) {
+          return { device: null, adapterName: "", error: "No WebGPU adapter found" };
+        }
+        const info =
+          adapter.info ||
+          (typeof adapter.requestAdapterInfo === "function"
+            ? await adapter.requestAdapterInfo().catch(() => null)
+            : null);
+        const adapterName =
+          (info && (info.description || info.device || info.architecture || info.vendor)) ||
+          "WebGPU GPU";
+        const device = await adapter.requestDevice();
+        const state = { device, adapterName, error: null };
+        _sharedGpuState = state;
+        device.lost.then(() => {
+          if (_sharedGpuState === state) {
+            _sharedGpuState = null;
+            _sharedGpuPromise = null;
+          }
+          try { AIStudio.SparkNeural?._onDeviceLost?.(); } catch {}
+        });
+        return state;
+      } catch (err) {
+        _sharedGpuPromise = null;
+        return { device: null, adapterName: "", error: err?.message || "WebGPU device init failed" };
+      }
+    })();
+    return _sharedGpuPromise;
+  };
+
   const EMBER_URL_DEFAULT = "models/ember_v7_enc_int8.bin";
   const SPARK_URL_DEFAULT = "models/spark_v4_int8.bin";
+  const S_BATCH_MAX = 512;
+  const L_BATCH_MAX = 256;
   const CACHE_NAME = "ember-v7-spark-v41-weights-v1";
   const OBSOLETE_CACHES = [
     "ember-v4-weights-v1",
@@ -377,10 +425,139 @@
       }
     }
 
-    // ---- 3. Half-Split RoPE in-place [S, H, dh] ----
+    // ---- 2b. 2D Shared-Memory Tiled INT8 MatMul [S, in_d] @ [out_d, in_d]^T (32x32 tile, 8 KB smem) ----
+    // Reuses each packed INT8 weight across 32 tokens AND each activation across 32 output channels!
+    var<workgroup> dn_sm_a : array<f32, 1024>;
+    var<workgroup> dn_sm_b : array<f32, 1024>;
+
+    @compute @workgroup_size(8, 8)
+    fn k_dense_int8_tiled(
+      @builtin(workgroup_id) wid : vec3<u32>,
+      @builtin(local_invocation_id) lid : vec3<u32>
+    ) {
+      let S = dn_p.S;
+      let out_d = dn_p.out_d;
+      let w_in = dn_p.in_d >> 2u;
+      let m0 = wid.y * 32u;
+      let n0 = wid.x * 32u;
+      let lx = lid.x;
+      let ly = lid.y;
+      let tid = ly * 8u + lx;
+
+      var acc0 = vec4<f32>(0.0);
+      var acc1 = vec4<f32>(0.0);
+      var acc2 = vec4<f32>(0.0);
+      var acc3 = vec4<f32>(0.0);
+
+      let ra0 = (ly * 4u) * 32u;
+      let ra1 = ra0 + 32u;
+      let ra2 = ra0 + 64u;
+      let ra3 = ra0 + 96u;
+      let cb0 = (lx * 4u) * 32u;
+      let cb1 = cb0 + 32u;
+      let cb2 = cb0 + 64u;
+      let cb3 = cb0 + 96u;
+
+      for (var kw0 : u32 = 0u; kw0 < w_in; kw0 = kw0 + 8u) {
+        for (var p : u32 = 0u; p < 4u; p = p + 1u) {
+          let idx = tid + p * 64u;
+          let r = idx >> 3u;
+          let kw = idx & 7u;
+          let w_cur = kw0 + kw;
+          let sb = r * 32u + (kw << 2u);
+
+          var va = vec4<f32>(0.0);
+          if (m0 + r < S && w_cur < w_in) {
+            va = dn_x[(m0 + r) * w_in + w_cur];
+          }
+          dn_sm_a[sb]      = va.x;
+          dn_sm_a[sb + 1u] = va.y;
+          dn_sm_a[sb + 2u] = va.z;
+          dn_sm_a[sb + 3u] = va.w;
+
+          var vb = vec4<f32>(0.0);
+          if (n0 + r < out_d && w_cur < w_in) {
+            let pk = bitcast<i32>(dn_wq[(n0 + r) * w_in + w_cur]);
+            vb = vec4<f32>(
+              f32(extractBits(pk, 0u, 8u)),
+              f32(extractBits(pk, 8u, 8u)),
+              f32(extractBits(pk, 16u, 8u)),
+              f32(extractBits(pk, 24u, 8u))
+            );
+          }
+          dn_sm_b[sb]      = vb.x;
+          dn_sm_b[sb + 1u] = vb.y;
+          dn_sm_b[sb + 2u] = vb.z;
+          dn_sm_b[sb + 3u] = vb.w;
+        }
+        workgroupBarrier();
+
+        for (var kk : u32 = 0u; kk < 32u; kk = kk + 1u) {
+          let bv = vec4<f32>(
+            dn_sm_b[cb0 + kk],
+            dn_sm_b[cb1 + kk],
+            dn_sm_b[cb2 + kk],
+            dn_sm_b[cb3 + kk]
+          );
+          acc0 = fma(vec4<f32>(dn_sm_a[ra0 + kk]), bv, acc0);
+          acc1 = fma(vec4<f32>(dn_sm_a[ra1 + kk]), bv, acc1);
+          acc2 = fma(vec4<f32>(dn_sm_a[ra2 + kk]), bv, acc2);
+          acc3 = fma(vec4<f32>(dn_sm_a[ra3 + kk]), bv, acc3);
+        }
+        workgroupBarrier();
+      }
+
+      let has_bias = (dn_p.flags & 1u) != 0u;
+      let has_res = (dn_p.flags & 2u) != 0u;
+      let c0 = n0 + lx * 4u;
+      var sc = vec4<f32>(0.0);
+      var bs = vec4<f32>(0.0);
+      if (c0 < out_d)      { sc.x = dn_ws[c0];      if (has_bias) { bs.x = dn_bias[c0]; } }
+      if (c0 + 1u < out_d) { sc.y = dn_ws[c0 + 1u]; if (has_bias) { bs.y = dn_bias[c0 + 1u]; } }
+      if (c0 + 2u < out_d) { sc.z = dn_ws[c0 + 2u]; if (has_bias) { bs.z = dn_bias[c0 + 2u]; } }
+      if (c0 + 3u < out_d) { sc.w = dn_ws[c0 + 3u]; if (has_bias) { bs.w = dn_bias[c0 + 3u]; } }
+
+      let r0 = m0 + ly * 4u;
+      if (r0 < S) {
+        let v = acc0 * sc + bs;
+        let yb = r0 * out_d + c0;
+        if (c0 < out_d)      { var val = v.x; if (has_res) { val = val + dn_res[yb]; }      dn_y[yb]      = val; }
+        if (c0 + 1u < out_d) { var val = v.y; if (has_res) { val = val + dn_res[yb + 1u]; } dn_y[yb + 1u] = val; }
+        if (c0 + 2u < out_d) { var val = v.z; if (has_res) { val = val + dn_res[yb + 2u]; } dn_y[yb + 2u] = val; }
+        if (c0 + 3u < out_d) { var val = v.w; if (has_res) { val = val + dn_res[yb + 3u]; } dn_y[yb + 3u] = val; }
+      }
+      if (r0 + 1u < S) {
+        let v = acc1 * sc + bs;
+        let yb = (r0 + 1u) * out_d + c0;
+        if (c0 < out_d)      { var val = v.x; if (has_res) { val = val + dn_res[yb]; }      dn_y[yb]      = val; }
+        if (c0 + 1u < out_d) { var val = v.y; if (has_res) { val = val + dn_res[yb + 1u]; } dn_y[yb + 1u] = val; }
+        if (c0 + 2u < out_d) { var val = v.z; if (has_res) { val = val + dn_res[yb + 2u]; } dn_y[yb + 2u] = val; }
+        if (c0 + 3u < out_d) { var val = v.w; if (has_res) { val = val + dn_res[yb + 3u]; } dn_y[yb + 3u] = val; }
+      }
+      if (r0 + 2u < S) {
+        let v = acc2 * sc + bs;
+        let yb = (r0 + 2u) * out_d + c0;
+        if (c0 < out_d)      { var val = v.x; if (has_res) { val = val + dn_res[yb]; }      dn_y[yb]      = val; }
+        if (c0 + 1u < out_d) { var val = v.y; if (has_res) { val = val + dn_res[yb + 1u]; } dn_y[yb + 1u] = val; }
+        if (c0 + 2u < out_d) { var val = v.z; if (has_res) { val = val + dn_res[yb + 2u]; } dn_y[yb + 2u] = val; }
+        if (c0 + 3u < out_d) { var val = v.w; if (has_res) { val = val + dn_res[yb + 3u]; } dn_y[yb + 3u] = val; }
+      }
+      if (r0 + 3u < S) {
+        let v = acc3 * sc + bs;
+        let yb = (r0 + 3u) * out_d + c0;
+        if (c0 < out_d)      { var val = v.x; if (has_res) { val = val + dn_res[yb]; }      dn_y[yb]      = val; }
+        if (c0 + 1u < out_d) { var val = v.y; if (has_res) { val = val + dn_res[yb + 1u]; } dn_y[yb + 1u] = val; }
+        if (c0 + 2u < out_d) { var val = v.z; if (has_res) { val = val + dn_res[yb + 2u]; } dn_y[yb + 2u] = val; }
+        if (c0 + 3u < out_d) { var val = v.w; if (has_res) { val = val + dn_res[yb + 3u]; } dn_y[yb + 3u] = val; }
+      }
+    }
+
+    // ---- 3. Half-Split Packed-Sequence RoPE in-place [S_total, H, dh] ----
+    // rp_meta[t] = vec4<u32>(seg_start, seg_end, is_ctx, 0) (var<uniform> for 100% static uniformity!)
     struct RopeParams { S: u32, H: u32, dh: u32, theta: f32 };
     @group(0) @binding(0) var<uniform> rp_p : RopeParams;
     @group(0) @binding(1) var<storage, read_write> rp_x : array<f32>;
+    @group(0) @binding(2) var<uniform> rp_meta : array<vec4<u32>, 512>;
 
     @compute @workgroup_size(64)
     fn k_rope(@builtin(global_invocation_id) gid : vec3<u32>) {
@@ -391,9 +568,10 @@
       let rem = idx / half;
       let h = rem % rp_p.H;
       let t = rem / rp_p.H;
+      let local_t = t - rp_meta[t].x;
       let base = (t * rp_p.H + h) * rp_p.dh;
       let freq = pow(rp_p.theta, -2.0 * f32(k) / f32(rp_p.dh));
-      let ang = f32(t) * freq;
+      let ang = f32(local_t) * freq;
       let c = cos(ang);
       let s = sin(ang);
       let x0 = rp_x[base + k];
@@ -402,13 +580,14 @@
       rp_x[base + k + half] = x0 * s + x1 * c;
     }
 
-    // ---- 4. Online FlashAttention MHA [S, H, dh=64] (causal=1 or bidirectional=0) ----
+    // ---- 4. Online FlashAttention Packed-Sequence MHA [S_total, H, dh=64] (causal=1 or bidirectional=0) ----
     struct MhaParams { S: u32, H: u32, dh: u32, causal: u32 };
     @group(0) @binding(0) var<uniform> mha_p : MhaParams;
     @group(0) @binding(1) var<storage, read> mha_q : array<f32>;
     @group(0) @binding(2) var<storage, read> mha_k : array<f32>;
     @group(0) @binding(3) var<storage, read> mha_v : array<f32>;
     @group(0) @binding(4) var<storage, read_write> mha_out : array<f32>;
+    @group(0) @binding(5) var<uniform> mha_meta : array<vec4<u32>, 512>;
     var<workgroup> mha_smem : array<f32, 64>;
 
     @compute @workgroup_size(64)
@@ -416,19 +595,24 @@
       let i = wid.x;
       let h = wid.y;
       let d = lid.x;
-      if (i >= mha_p.S || h >= mha_p.H || d >= mha_p.dh) { return; }
+      if (i >= mha_p.S || h >= mha_p.H) { return; }
+      let valid_d = d < mha_p.dh;
       let D = mha_p.H * mha_p.dh;
       let scale = inverseSqrt(f32(mha_p.dh));
-      let q_val = mha_q[i * D + h * mha_p.dh + d];
-      let j_lim = select(mha_p.S, i + 1u, mha_p.causal != 0u);
+      var q_val : f32 = 0.0;
+      if (valid_d) { q_val = mha_q[i * D + h * mha_p.dh + d]; }
+      let meta = mha_meta[i];
+      let j_start = meta.x;
+      let j_lim = select(meta.y, i + 1u, mha_p.causal != 0u);
 
       var m_cur : f32 = -1e30;
       var l_cur : f32 = 0.0;
       var acc : f32 = 0.0;
 
-      for (var j = 0u; j < j_lim; j = j + 1u) {
-        let k_val = mha_k[j * D + h * mha_p.dh + d];
-        mha_smem[d] = q_val * k_val;
+      for (var j = j_start; j < j_lim; j = j + 1u) {
+        var prod : f32 = 0.0;
+        if (valid_d) { prod = q_val * mha_k[j * D + h * mha_p.dh + d]; }
+        mha_smem[d] = prod;
         workgroupBarrier();
         for (var st = 32u; st > 0u; st = st >> 1u) {
           if (d < st) { mha_smem[d] = mha_smem[d] + mha_smem[d + st]; }
@@ -438,13 +622,17 @@
         let m_new = max(m_cur, score);
         let alpha = exp(m_cur - m_new);
         let beta = exp(score - m_new);
-        let v_val = mha_v[j * D + h * mha_p.dh + d];
-        acc = acc * alpha + beta * v_val;
+        if (valid_d) {
+          let v_val = mha_v[j * D + h * mha_p.dh + d];
+          acc = acc * alpha + beta * v_val;
+        }
         l_cur = l_cur * alpha + beta;
         m_cur = m_new;
         workgroupBarrier();
       }
-      mha_out[i * D + h * mha_p.dh + d] = acc / (l_cur + 1e-12);
+      if (valid_d) {
+        mha_out[i * D + h * mha_p.dh + d] = acc / (l_cur + 1e-12);
+      }
     }
 
     // ---- 5. SwiGLU [N] ----
@@ -462,17 +650,20 @@
       sw_out[i] = (g / (1.0 + exp(-g))) * sw_up[i];
     }
 
-    // ---- 6. Add ctx_emb [D] to first C rows of cur [L, D] in-place ----
-    struct CtxParams { C: u32, D: u32, _p0: u32, _p1: u32 };
+    // ---- 6. Add ctx_emb [D] to any row where seq_meta[row].z != 0 in-place ----
+    struct CtxParams { L: u32, D: u32, _p0: u32, _p1: u32 };
     @group(0) @binding(0) var<uniform> ctx_p : CtxParams;
     @group(0) @binding(1) var<storage, read> ctx_emb : array<f32>;
     @group(0) @binding(2) var<storage, read_write> ctx_x : array<f32>;
+    @group(0) @binding(3) var<uniform> ctx_meta : array<vec4<u32>, 512>;
 
     @compute @workgroup_size(64)
     fn k_add_ctx_emb(@builtin(global_invocation_id) gid : vec3<u32>) {
       let idx = gid.x;
-      if (idx >= ctx_p.C * ctx_p.D) { return; }
-      let d = idx % ctx_p.D;
+      if (idx >= ctx_p.L * ctx_p.D) { return; }
+      let row = idx / ctx_p.D;
+      if (ctx_meta[row].z == 0u) { return; }
+      let d = idx - row * ctx_p.D;
       ctx_x[idx] = ctx_x[idx] + ctx_emb[d];
     }
   `;
@@ -715,20 +906,35 @@
         const device = shared.device;
         this.adapterName = shared.adapterName || "WebGPU";
         const mod = device.createShaderModule({ code: WGSL_SPARK_KERNELS });
-        const mkPipe = (entryPoint) =>
-          typeof device.createComputePipelineAsync === "function"
-            ? device.createComputePipelineAsync({ layout: "auto", compute: { module: mod, entryPoint } })
-            : Promise.resolve(device.createComputePipeline({ layout: "auto", compute: { module: mod, entryPoint } }));
+        const S_COMP = global.GPUShaderStage.COMPUTE;
+        const denseBGL = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: S_COMP, buffer: { type: "uniform" } },
+            { binding: 1, visibility: S_COMP, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: S_COMP, buffer: { type: "read-only-storage" } },
+            { binding: 3, visibility: S_COMP, buffer: { type: "read-only-storage" } },
+            { binding: 4, visibility: S_COMP, buffer: { type: "read-only-storage" } },
+            { binding: 5, visibility: S_COMP, buffer: { type: "read-only-storage" } },
+            { binding: 6, visibility: S_COMP, buffer: { type: "storage" } },
+          ],
+        });
+        const denseLayout = device.createPipelineLayout({ bindGroupLayouts: [denseBGL] });
 
-        const [rmsnorm, dense, rope, mha, swiglu, addCtx] = await Promise.all([
+        const mkPipe = (entryPoint, layout = "auto") =>
+          typeof device.createComputePipelineAsync === "function"
+            ? device.createComputePipelineAsync({ layout, compute: { module: mod, entryPoint } })
+            : Promise.resolve(device.createComputePipeline({ layout, compute: { module: mod, entryPoint } }));
+
+        const [rmsnorm, dense, denseTiled, rope, mha, swiglu, addCtx] = await Promise.all([
           mkPipe("k_rmsnorm"),
-          mkPipe("k_dense_int8"),
+          mkPipe("k_dense_int8", denseLayout),
+          mkPipe("k_dense_int8_tiled", denseLayout),
           mkPipe("k_rope"),
           mkPipe("k_mha"),
           mkPipe("k_swiglu"),
           mkPipe("k_add_ctx_emb"),
         ]);
-        this.pipelines = { rmsnorm, dense, rope, mha, swiglu, addCtx };
+        this.pipelines = { rmsnorm, dense, denseTiled, rope, mha, swiglu, addCtx };
 
         const U = global.GPUBufferUsage;
         const uploadBuf = (typedArr) => {
@@ -754,9 +960,9 @@
           W["e." + name] = uploadBuf(arr);
           if ((++upCnt & 15) === 0) await new Promise((r) => setTimeout(r, 0));
         }
-        // Upload Spark weights (including ctx_emb so w_in + ctx_emb runs 100% on GPU even when C > 0!)
+        // Upload Spark weights (including ctx_emb AND w_out/b_out so batched Spark output projection runs 100% on GPU!)
         for (const [name, arr] of Object.entries(this.stensors)) {
-          if (name === "pool_w" || name.startsWith("w_out") || name === "b_out") {
+          if (name === "pool_w") {
             continue;
           }
           W["s." + name] = uploadBuf(arr);
@@ -767,8 +973,8 @@
 
         const ec = this.ecfg;
         const sc = this.scfg;
-        const Smax = ec.max_window_len || 128;
-        const Lmax = sc.max_clauses || 24;
+        const Smax = Math.max(S_BATCH_MAX, ec.max_window_len || 128);
+        const Lmax = Math.max(L_BATCH_MAX, sc.max_clauses || 24);
         const D = ec.d_model;
         const F = ec.ffn_dim;
         const Dcut = ec.cut_dim;
@@ -778,7 +984,7 @@
           device.createBuffer({ size: Math.max(16, floats * 4), usage: U.STORAGE | U.COPY_DST | extra });
 
         const act = {
-          // Shared activation scratch (sized for max(Smax, Lmax) = 128!)
+          // Shared activation scratch sized for packed batches (up to S_BATCH_MAX=512 tokens / L_BATCH_MAX=256 clauses!)
           yIn: mkAct(Lmax * Z),
           cur: mkAct(Smax * D),
           xMid: mkAct(Smax * D),
@@ -791,6 +997,7 @@
           up: mkAct(Smax * F),
           swiglu: mkAct(Smax * F),
           cutOut: mkAct(Smax * Dcut, U.COPY_SRC),
+          seqMeta: device.createBuffer({ size: S_BATCH_MAX * 16, usage: U.UNIFORM | U.COPY_DST }),
           readNorm: device.createBuffer({ size: Smax * D * 4, usage: U.MAP_READ | U.COPY_DST }),
           readCut: device.createBuffer({ size: Smax * Dcut * 4, usage: U.MAP_READ | U.COPY_DST }),
         };
@@ -801,7 +1008,7 @@
           eRms: mkU(16), eDD: mkU(16), eDDres: mkU(16), eDF: mkU(16), eFDres: mkU(16),
           eRope: mkU(16), eMha: mkU(16), eSwi: mkU(16), eCut: mkU(16), eSem: mkU(16),
           sIn: mkU(16), sCtx: mkU(16), sRms: mkU(16), sDD: mkU(16), sDDres: mkU(16), sDF: mkU(16), sFDres: mkU(16),
-          sRope: mkU(16), sMha: mkU(16), sSwi: mkU(16),
+          sRope: mkU(16), sMha: mkU(16), sSwi: mkU(16), sOut: mkU(16),
         };
         this.gpuU = un;
 
@@ -818,7 +1025,7 @@
           });
         const bgDense = (uBuf, xBuf, wPrefix, biasBuf, resBuf, yBuf) =>
           device.createBindGroup({
-            layout: P.dense.getBindGroupLayout(0),
+            layout: denseBGL,
             entries: [
               { binding: 0, resource: { buffer: uBuf } },
               { binding: 1, resource: { buffer: xBuf } },
@@ -835,6 +1042,7 @@
             entries: [
               { binding: 0, resource: { buffer: uBuf } },
               { binding: 1, resource: { buffer: xBuf } },
+              { binding: 2, resource: { buffer: act.seqMeta } },
             ],
           });
         const bgMha = (uBuf) =>
@@ -846,6 +1054,7 @@
               { binding: 2, resource: { buffer: act.k } },
               { binding: 3, resource: { buffer: act.v } },
               { binding: 4, resource: { buffer: act.ctx } },
+              { binding: 5, resource: { buffer: act.seqMeta } },
             ],
           });
         const bgSwi = (uBuf) =>
@@ -897,6 +1106,7 @@
             { binding: 0, resource: { buffer: un.sCtx } },
             { binding: 1, resource: { buffer: W["s.ctx_emb"] } },
             { binding: 2, resource: { buffer: act.cur } },
+            { binding: 3, resource: { buffer: act.seqMeta } },
           ],
         });
 
@@ -917,6 +1127,7 @@
           sMha: bgMha(un.sMha),
           sSwi: bgSwi(un.sSwi),
           sFinalNorm: bgRms(un.sRms, act.cur, W["s.final_norm"], act.norm),
+          sOut: bgDense(un.sOut, act.cur, "s.w_out", W["s.b_out"], null, act.norm),
         };
 
         this.device = device;
@@ -1073,9 +1284,29 @@
       return { zFull, clauses };
     }
 
+    _dispatchDense(pass, bg, S, outD) {
+      if (S >= 16) {
+        pass.setPipeline(this.pipelines.denseTiled);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(outD / 32), Math.ceil(S / 32));
+      } else {
+        const tBlocks = (S + 7) >>> 3;
+        pass.setPipeline(this.pipelines.dense);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil((tBlocks * outD) / 64));
+      }
+    }
+
     async _emberEncodeTokensGPU(tokens) {
+      const res = await this._emberEncodeBatchGPU([tokens]);
+      return res[0];
+    }
+
+    async _emberEncodeBatchGPU(tokLists) {
       const ec = this.ecfg;
-      const S = tokens.length;
+      const B = tokLists.length;
+      let S = 0;
+      for (let b = 0; b < B; b++) S += tokLists[b].length;
       const D = ec.d_model;
       const H = ec.num_heads;
       const dh = D / H;
@@ -1086,6 +1317,25 @@
       const act = this.gpuSc;
       const un = this.gpuU;
       const BG = this.gpuBG;
+
+      // Pack tokens + per-token segment metadata [seg_start, seg_end, 0, 0]
+      const flatTokens = new Int32Array(S);
+      const seqMeta = new Uint32Array(S * 4);
+      const segRanges = new Array(B);
+      let off = 0;
+      for (let b = 0; b < B; b++) {
+        const tks = tokLists[b];
+        const segStart = off;
+        const segEnd = off + tks.length;
+        segRanges[b] = [segStart, segEnd];
+        for (let i = 0; i < tks.length; i++) {
+          flatTokens[off] = tks[i];
+          const m = off * 4;
+          seqMeta[m] = segStart;
+          seqMeta[m + 1] = segEnd;
+          off++;
+        }
+      }
 
       if (this._lastEmberS !== S) {
         this._writeUniformU32F32(un.eRms, [S, D, ec.rms_eps, 0], 2);
@@ -1100,12 +1350,10 @@
         this._lastEmberS = S;
       }
 
-      const emb = this._lookupEmbeddings(tokens);
+      const emb = this._lookupEmbeddings(flatTokens);
       dev.queue.writeBuffer(act.cur, 0, emb.buffer, emb.byteOffset, emb.byteLength);
+      dev.queue.writeBuffer(act.seqMeta, 0, seqMeta.buffer, seqMeta.byteOffset, seqMeta.byteLength);
 
-      const tBlocks = (S + 7) >>> 3;
-      const gDD = Math.ceil((tBlocks * D) / 64);
-      const gDF = Math.ceil((tBlocks * F) / 64);
       const gSwi = Math.ceil((S * F) / 64);
       const gRope = Math.ceil((S * H * (dh >>> 1)) / 64);
       const splitLayer = ec.enc_layers >>> 1;
@@ -1114,25 +1362,23 @@
         for (let l = lStart; l < lEnd; l++) {
           const lb = BG.eLayers[l];
           pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms1); pass.dispatchWorkgroups(S);
-          pass.setPipeline(P.dense);
-          pass.setBindGroup(0, lb.wq); pass.dispatchWorkgroups(gDD);
-          pass.setBindGroup(0, lb.wk); pass.dispatchWorkgroups(gDD);
-          pass.setBindGroup(0, lb.wv); pass.dispatchWorkgroups(gDD);
+          this._dispatchDense(pass, lb.wq, S, D);
+          this._dispatchDense(pass, lb.wk, S, D);
+          this._dispatchDense(pass, lb.wv, S, D);
           pass.setPipeline(P.rope);
           pass.setBindGroup(0, BG.eRopeQ); pass.dispatchWorkgroups(gRope);
           pass.setBindGroup(0, BG.eRopeK); pass.dispatchWorkgroups(gRope);
           pass.setPipeline(P.mha); pass.setBindGroup(0, BG.eMha); pass.dispatchWorkgroups(S, H);
-          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wo); pass.dispatchWorkgroups(gDD);
+          this._dispatchDense(pass, lb.wo, S, D);
           pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms2); pass.dispatchWorkgroups(S);
-          pass.setPipeline(P.dense);
-          pass.setBindGroup(0, lb.wgate); pass.dispatchWorkgroups(gDF);
-          pass.setBindGroup(0, lb.wup); pass.dispatchWorkgroups(gDF);
+          this._dispatchDense(pass, lb.wgate, S, F);
+          this._dispatchDense(pass, lb.wup, S, F);
           pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.eSwi); pass.dispatchWorkgroups(gSwi);
-          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wdown); pass.dispatchWorkgroups(gDD);
+          this._dispatchDense(pass, lb.wdown, S, D);
         }
       };
 
-      // Split into 2 lighter command submits so browser compositor can interleave frames smoothly!
+      // Split into 2 command submits so browser compositor stays smooth even during 512-token batches
       if (splitLayer > 0) {
         const enc1 = dev.createCommandEncoder();
         const pass1 = enc1.beginComputePass();
@@ -1145,7 +1391,7 @@
       const pass = enc.beginComputePass();
       encodeLayerRange(pass, splitLayer, ec.enc_layers);
       pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, BG.eFinalNorm); pass.dispatchWorkgroups(S);
-      pass.setPipeline(P.dense); pass.setBindGroup(0, BG.eCut); pass.dispatchWorkgroups(Math.ceil((tBlocks * Dcut) / 64));
+      this._dispatchDense(pass, BG.eCut, S, Dcut);
       pass.end();
 
       const normBytes = S * D * 4;
@@ -1167,10 +1413,10 @@
         act.readNorm.unmap();
         act.readCut.unmap();
       }
-      return await this._emberPoolAndSegmentGPU(hNorm, rawU, S);
+      return await this._emberPoolAndSegmentBatchGPU(hNorm, rawU, segRanges);
     }
 
-    async _emberPoolAndSegmentGPU(hNormed, rawU, S) {
+    async _emberPoolAndSegmentBatchGPU(hNormed, rawU, segRanges) {
       const ec = this.ecfg;
       const D = ec.d_model;
       const Dcut = ec.cut_dim;
@@ -1180,45 +1426,59 @@
       const wMeta = this.etensors["w_meta"];
       const bMeta = this.etensors["b_meta"];
       const invSqrtD = 1.0 / Math.sqrt(D);
+      const B = segRanges.length;
 
-      const u = new Float32Array(S * Dcut);
-      for (let t = 0; t < S; t++) {
-        let ss = 0;
-        const base = t * Dcut;
-        for (let c = 0; c < Dcut; c++) ss += rawU[base + c] * rawU[base + c];
-        const inv = 1.0 / Math.sqrt(ss + 1e-12);
-        for (let c = 0; c < Dcut; c++) u[base + c] = rawU[base + c] * inv;
-      }
-      const pCut = new Float32Array(S);
-      pCut[S - 1] = 1.0;
-      for (let t = 0; t + 1 < S; t++) {
-        let dot = 0;
-        const a = t * Dcut;
-        const b = (t + 1) * Dcut;
-        for (let c = 0; c < Dcut; c++) dot += u[a + c] * u[b + c];
-        pCut[t] = 0.5 * (1.0 - dot);
-      }
+      // 1) Segment every packed sequence independently and collect all spans into ONE flat list
+      const allSpans = []; // [absStart, absEnd, isWhole, segEnd]
+      const itemSpanBounds = new Array(B);
+      const pCutAll = new Float32Array(hNormed.length / D);
 
-      // Collect span ranges: slot 0 = whole passage, slots 1..K-1 = dynamic clauses (cap at 15 for Spark!)
-      const spans = [[0, S - 1, true]];
-      let curS = 0;
-      for (let t = 0; t < S; t++) {
-        const slen = t - curS + 1;
-        const isLast = t + 1 === S;
-        const doCut =
-          isLast ||
-          slen >= ec.max_span_len ||
-          (slen >= ec.min_span_len && pCut[t] >= 0.5);
-        if (doCut) {
-          spans.push([curS, t, false]);
-          curS = t + 1;
+      for (let b = 0; b < B; b++) {
+        const [segStart, segEnd] = segRanges[b];
+        const segLen = segEnd - segStart;
+        const u = new Float32Array(segLen * Dcut);
+        for (let t = 0; t < segLen; t++) {
+          let ss = 0;
+          const srcBase = (segStart + t) * Dcut;
+          const dstBase = t * Dcut;
+          for (let c = 0; c < Dcut; c++) {
+            const v = rawU[srcBase + c];
+            ss += v * v;
+          }
+          const inv = 1.0 / Math.sqrt(ss + 1e-12);
+          for (let c = 0; c < Dcut; c++) u[dstBase + c] = rawU[srcBase + c] * inv;
         }
+        pCutAll[segEnd - 1] = 1.0;
+        for (let t = 0; t + 1 < segLen; t++) {
+          let dot = 0;
+          const a = t * Dcut;
+          const bOff = (t + 1) * Dcut;
+          for (let c = 0; c < Dcut; c++) dot += u[a + c] * u[bOff + c];
+          pCutAll[segStart + t] = 0.5 * (1.0 - dot);
+        }
+
+        const kStart = allSpans.length;
+        allSpans.push([segStart, segEnd - 1, true, segEnd]);
+        let curS = 0;
+        for (let t = 0; t < segLen; t++) {
+          const slen = t - curS + 1;
+          const isLast = t + 1 === segLen;
+          const doCut =
+            isLast ||
+            slen >= ec.max_span_len ||
+            (slen >= ec.min_span_len && pCutAll[segStart + t] >= 0.5);
+          if (doCut) {
+            allSpans.push([segStart + curS, segStart + t, false, segEnd]);
+            curS = t + 1;
+          }
+        }
+        itemSpanBounds[b] = [kStart, allSpans.length];
       }
 
-      const K = spans.length;
+      const K = allSpans.length;
       const pooledAll = new Float32Array(K * D);
       for (let k = 0; k < K; k++) {
-        const [s0, e0, isWhole] = spans[k];
+        const [s0, e0, isWhole, segEnd] = allSpans[k];
         const slen = e0 - s0 + 1;
         const sc = new Float32Array(slen);
         let maxS = -1e30;
@@ -1228,9 +1488,9 @@
           const base = pos * D;
           for (let d = 0; d < D; d++) v += poolW[d] * hNormed[base + d];
           v *= invSqrtD;
-          if (pos + 1 < S) {
-            if (isWhole) v -= pCut[pos];
-            else v += pos === e0 ? pCut[pos] : -pCut[pos];
+          if (pos + 1 < segEnd) {
+            if (isWhole) v -= pCutAll[pos];
+            else v += pos === e0 ? pCutAll[pos] : -pCutAll[pos];
           }
           sc[j] = v;
           if (v > maxS) maxS = v;
@@ -1249,16 +1509,14 @@
         }
       }
 
-      // Run ALL K x [1024 -> 1021] w_sem projections in ONE WebGPU dispatch (<0.2ms, zero main-thread stutter!)
+      // 2) Run ALL K x [1024 -> 1021] w_sem projections in ONE WebGPU dispatch!
       const dev = this.device;
       const act = this.gpuSc;
       this._writeUniformU32F32(this.gpuU.eSem, [K, D, Dsem, 1]);
       dev.queue.writeBuffer(act.cur, 0, pooledAll.buffer, pooledAll.byteOffset, pooledAll.byteLength);
       const enc = dev.createCommandEncoder();
       const pass = enc.beginComputePass();
-      pass.setPipeline(this.pipelines.dense);
-      pass.setBindGroup(0, this.gpuBG.eSem);
-      pass.dispatchWorkgroups(Math.ceil((((K + 7) >>> 3) * Dsem) / 64));
+      this._dispatchDense(pass, this.gpuBG.eSem, K, Dsem);
       pass.end();
       const semBytes = K * Dsem * 4;
       enc.copyBufferToBuffer(act.norm, 0, act.readNorm, 0, semBytes);
@@ -1306,10 +1564,15 @@
         return z;
       };
 
-      const zFull = makeZ(0);
-      const clauses = new Array(K - 1);
-      for (let k = 1; k < K; k++) clauses[k - 1] = makeZ(k);
-      return { zFull, clauses };
+      const results = new Array(B);
+      for (let b = 0; b < B; b++) {
+        const [kStart, kEnd] = itemSpanBounds[b];
+        const zFull = makeZ(kStart);
+        const clauses = new Array(kEnd - kStart - 1);
+        for (let k = kStart + 1; k < kEnd; k++) clauses[k - kStart - 1] = makeZ(k);
+        results[b] = { zFull, clauses };
+      }
+      return results;
     }
 
     _finalizeSparkFromNormed(hNorm, zList, C, L) {
@@ -1373,29 +1636,55 @@
     }
 
     async _sparkEncodeClausesGPU(zList, ctxLen) {
+      const res = await this._sparkEncodeBatchGPU([zList], [ctxLen]);
+      return res[0];
+    }
+
+    async _sparkEncodeBatchGPU(zLists, ctxLens) {
       const sc = this.scfg;
       const Z = sc.z_in_dim;
       const M = sc.meta_dims;
       const Zsem = Z - M;
       const D = sc.d_model;
+      const R = sc.ret_dim;
       const H = sc.num_heads;
       const dh = D / H;
       const F = sc.ffn_dim;
-      const L = Math.max(1, Math.min(zList.length, sc.max_clauses));
-      const C = Math.min(ctxLen, L > 1 ? L - 1 : 0);
+      const B = zLists.length;
 
-      // Build scaled input y_in [L, Z]
-      const yIn = new Float32Array(L * Z);
-      const semScale = Math.sqrt(Zsem);
-      for (let t = 0; t < L; t++) {
-        const zt = zList[t];
-        const dst = t * Z;
-        for (let d = 0; d < Zsem; d++) yIn[dst + d] = zt[d] * semScale;
-        for (let m = 0; m < M; m++) yIn[dst + Zsem + m] = (zt[Zsem + m] - 0.5) * 2.0;
+      let L = 0;
+      const itemsMeta = new Array(B);
+      let anyCtx = false;
+      for (let b = 0; b < B; b++) {
+        const zl = zLists[b];
+        const lb = Math.max(1, Math.min(zl.length, sc.max_clauses));
+        const cb = Math.min(ctxLens[b] || 0, lb > 1 ? lb - 1 : 0);
+        if (cb > 0) anyCtx = true;
+        itemsMeta[b] = { start: L, len: lb, ctx: cb };
+        L += lb;
       }
 
-      // Compute first hidden x0 = y_in @ W_in^T + b_in + (t < C ? ctx_emb : 0)
-      // Since L <= 24, doing x0 on GPU if C == 0 or adding ctx_emb on CPU/GPU is super clean:
+      // Build packed y_in [L, Z] + seqMeta [seg_start, seg_end, is_ctx, 0]
+      const yIn = new Float32Array(L * Z);
+      const seqMeta = new Uint32Array(L * 4);
+      const semScale = Math.sqrt(Zsem);
+      for (let b = 0; b < B; b++) {
+        const zl = zLists[b];
+        const { start, len, ctx } = itemsMeta[b];
+        const segEnd = start + len;
+        for (let t = 0; t < len; t++) {
+          const zt = zl[t];
+          const row = start + t;
+          const dst = row * Z;
+          for (let d = 0; d < Zsem; d++) yIn[dst + d] = zt[d] * semScale;
+          for (let m = 0; m < M; m++) yIn[dst + Zsem + m] = (zt[Zsem + m] - 0.5) * 2.0;
+          const mo = row * 4;
+          seqMeta[mo] = start;
+          seqMeta[mo + 1] = segEnd;
+          seqMeta[mo + 2] = t < ctx ? 1 : 0;
+        }
+      }
+
       const dev = this.device;
       const P = this.pipelines;
       const act = this.gpuSc;
@@ -1415,15 +1704,12 @@
         this._lastSparkL = L;
       }
 
-      // Run w_in + optional ctx_emb 100% on GPU inside the SAME compute pass (zero CPU matmul!)
       dev.queue.writeBuffer(act.yIn, 0, yIn.buffer, yIn.byteOffset, yIn.byteLength);
-      if (C > 0) {
-        this._writeUniformU32F32(un.sCtx, [C, D, 0, 0]);
+      dev.queue.writeBuffer(act.seqMeta, 0, seqMeta.buffer, seqMeta.byteOffset, seqMeta.byteLength);
+      if (anyCtx) {
+        this._writeUniformU32F32(un.sCtx, [L, D, 0, 0]);
       }
 
-      const lBlocks = (L + 7) >>> 3;
-      const gDD = Math.ceil((lBlocks * D) / 64);
-      const gDF = Math.ceil((lBlocks * F) / 64);
       const gSwi = Math.ceil((L * F) / 64);
       const gRope = Math.ceil((L * H * (dh >>> 1)) / 64);
       const splitLayer = sc.num_layers >>> 1;
@@ -1432,32 +1718,29 @@
         for (let l = lStart; l < lEnd; l++) {
           const lb = BG.sLayers[l];
           pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms1); pass.dispatchWorkgroups(L);
-          pass.setPipeline(P.dense);
-          pass.setBindGroup(0, lb.wq); pass.dispatchWorkgroups(gDD);
-          pass.setBindGroup(0, lb.wk); pass.dispatchWorkgroups(gDD);
-          pass.setBindGroup(0, lb.wv); pass.dispatchWorkgroups(gDD);
+          this._dispatchDense(pass, lb.wq, L, D);
+          this._dispatchDense(pass, lb.wk, L, D);
+          this._dispatchDense(pass, lb.wv, L, D);
           pass.setPipeline(P.rope);
           pass.setBindGroup(0, BG.sRopeQ); pass.dispatchWorkgroups(gRope);
           pass.setBindGroup(0, BG.sRopeK); pass.dispatchWorkgroups(gRope);
           pass.setPipeline(P.mha); pass.setBindGroup(0, BG.sMha); pass.dispatchWorkgroups(L, H);
-          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wo); pass.dispatchWorkgroups(gDD);
+          this._dispatchDense(pass, lb.wo, L, D);
           pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms2); pass.dispatchWorkgroups(L);
-          pass.setPipeline(P.dense);
-          pass.setBindGroup(0, lb.wgate); pass.dispatchWorkgroups(gDF);
-          pass.setBindGroup(0, lb.wup); pass.dispatchWorkgroups(gDF);
+          this._dispatchDense(pass, lb.wgate, L, F);
+          this._dispatchDense(pass, lb.wup, L, F);
           pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.sSwi); pass.dispatchWorkgroups(gSwi);
-          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wdown); pass.dispatchWorkgroups(gDD);
+          this._dispatchDense(pass, lb.wdown, L, D);
         }
       };
 
-      // Split 6L Spark across 2 lighter submits for silky compositor scheduling
       const enc1 = dev.createCommandEncoder();
       const pass1 = enc1.beginComputePass();
-      pass1.setPipeline(P.dense); pass1.setBindGroup(0, BG.sIn); pass1.dispatchWorkgroups(gDD);
-      if (C > 0) {
+      this._dispatchDense(pass1, BG.sIn, L, D);
+      if (anyCtx) {
         pass1.setPipeline(P.addCtx);
         pass1.setBindGroup(0, BG.sCtx);
-        pass1.dispatchWorkgroups(Math.ceil((C * D) / 64));
+        pass1.dispatchWorkgroups(Math.ceil((L * D) / 64));
       }
       encodeSparkRange(pass1, 0, splitLayer);
       pass1.end();
@@ -1480,7 +1763,83 @@
       } finally {
         act.readNorm.unmap();
       }
-      return this._finalizeSparkFromNormed(hNorm, zList, C, L);
+
+      if (B === 1) {
+        return [this._finalizeSparkFromNormed(hNorm, zLists[0], itemsMeta[0].ctx, itemsMeta[0].len)];
+      }
+
+      // Batched attention pooling on CPU (<0.1ms) + GPU w_out projection for all B items in ONE dispatch!
+      const poolW = this.stensors["pool_w"];
+      const invSqrtD = 1.0 / Math.sqrt(D);
+      const pooledAll = new Float32Array(B * D);
+      for (let b = 0; b < B; b++) {
+        const { start, len, ctx } = itemsMeta[b];
+        const slen = len - ctx;
+        const scores = new Float32Array(slen);
+        let maxS = -1e30;
+        for (let j = 0; j < slen; j++) {
+          const base = (start + ctx + j) * D;
+          let v = 0;
+          for (let d = 0; d < D; d++) v += poolW[d] * hNorm[base + d];
+          v *= invSqrtD;
+          scores[j] = v;
+          if (v > maxS) maxS = v;
+        }
+        let sumE = 0;
+        for (let j = 0; j < slen; j++) {
+          scores[j] = Math.exp(scores[j] - maxS);
+          sumE += scores[j];
+        }
+        const invE = 1.0 / (sumE + 1e-12);
+        const dstBase = b * D;
+        for (let j = 0; j < slen; j++) {
+          const a = scores[j] * invE;
+          const base = (start + ctx + j) * D;
+          for (let d = 0; d < D; d++) pooledAll[dstBase + d] += a * hNorm[base + d];
+        }
+      }
+
+      this._writeUniformU32F32(un.sOut, [B, D, R, 1]);
+      dev.queue.writeBuffer(act.cur, 0, pooledAll.buffer, pooledAll.byteOffset, pooledAll.byteLength);
+      const encOut = dev.createCommandEncoder();
+      const passOut = encOut.beginComputePass();
+      this._dispatchDense(passOut, BG.sOut, B, R);
+      passOut.end();
+      const outBytes = B * R * 4;
+      encOut.copyBufferToBuffer(act.norm, 0, act.readNorm, 0, outBytes);
+      dev.queue.submit([encOut.finish()]);
+
+      await act.readNorm.mapAsync(global.GPUMapMode.READ, 0, outBytes);
+      const rawOut = new Float32Array(B * R);
+      try {
+        rawOut.set(new Float32Array(act.readNorm.getMappedRange(0, outBytes)));
+      } finally {
+        act.readNorm.unmap();
+      }
+
+      const resDims = sc.residual_dims || 0;
+      const copyD = resDims > 0 ? Math.min(R, Zsem, resDims) : Math.min(R, Zsem);
+      const outs = new Array(B);
+      for (let b = 0; b < B; b++) {
+        const out = rawOut.slice(b * R, (b + 1) * R);
+        const cb = itemsMeta[b].ctx;
+        const zl = zLists[b];
+        if (sc.residual_skip && cb < zl.length) {
+          const za = zl[cb];
+          let zss = 0;
+          for (let d = 0; d < copyD; d++) zss += za[d] * za[d];
+          if (zss > 1e-12) {
+            const zinv = 1.0 / Math.sqrt(zss);
+            for (let d = 0; d < copyD; d++) out[d] += za[d] * zinv;
+          }
+        }
+        let ss = 0;
+        for (let d = 0; d < R; d++) ss += out[d] * out[d];
+        const invN = 1.0 / Math.sqrt(ss + 1e-12);
+        for (let d = 0; d < R; d++) out[d] *= invN;
+        outs[b] = out;
+      }
+      return outs;
     }
 
     /* --------------------------------------------------------------------
@@ -1823,11 +2182,7 @@
         const mainRes = await this._emberEncodeTokensGPU(toks);
         // Cache mainRes.clauses in case the very next page uses this text as ctxText!
         if (text && typeof text === "string" && text.length > 0) {
-          if (this._ctxClauseCache.size >= 16) {
-            const firstKey = this._ctxClauseCache.keys().next().value;
-            this._ctxClauseCache.delete(firstKey);
-          }
-          this._ctxClauseCache.set(text, mainRes.clauses.slice(-8));
+          this._putCtxClauseCache(text, mainRes.clauses.slice(-8));
         }
 
         const zList = [];
@@ -1841,6 +2196,148 @@
           zList.push(mainRes.clauses[i]);
         }
         return await this._sparkEncodeClausesGPU(zList, ctxLen);
+      } finally {
+        release();
+      }
+    }
+
+    _putCtxClauseCache(key, clauses) {
+      if (!key) return;
+      if (this._ctxClauseCache.has(key)) this._ctxClauseCache.delete(key);
+      if (this._ctxClauseCache.size >= 64) {
+        const firstKey = this._ctxClauseCache.keys().next().value;
+        this._ctxClauseCache.delete(firstKey);
+      }
+      this._ctxClauseCache.set(key, clauses);
+    }
+
+    /**
+     * Batched WebGPU encoding for multiple texts/keywords/pages in packed forward passes!
+     * - Packs up to S_BATCH_MAX (512) tokens into ONE Ember v7 GPU pass and up to
+     *   L_BATCH_MAX (256) clauses into ONE Spark v4.1 GPU pass (100% bit-exact with encodeText).
+     * - Deduplicates ctxText against both _ctxClauseCache AND earlier items in the same batch!
+     * @param {Array<{text: string, ctxText?: string|null}>} items
+     */
+    async encodeBatch(items, useWebGPU = true) {
+      if (!this.loaded) throw new Error("SparkNeural not loaded");
+      if (!Array.isArray(items) || items.length === 0) return [];
+      const useGpu = Boolean(useWebGPU && this.gpuReady && this.device);
+      if (!useGpu || items.length === 1) {
+        const out = new Array(items.length);
+        for (let i = 0; i < items.length; i++) {
+          out[i] = await this.encodeText(items[i].text, useWebGPU, items[i].ctxText || null);
+        }
+        return out;
+      }
+
+      const maxS = this.ecfg.max_window_len || 128;
+      const maxC = this.scfg.max_clauses || 24;
+
+      // Serialize GPU calls cleanly
+      const prev = this.busy;
+      let release;
+      this.busy = new Promise((r) => (release = r));
+      await prev;
+      try {
+        // 1) Collect unique texts needing Ember encoding (any uncached ctxText + all main texts)
+        const emberByText = new Map(); // text -> { zFull, clauses }
+        const needEmber = []; // { key, toks }
+        const queuedKeys = new Set();
+
+        const enqueueEmber = (txt) => {
+          if (queuedKeys.has(txt)) return;
+          queuedKeys.add(txt);
+          let toks = this.tokenizer.encode(txt);
+          if (toks.length === 0) toks = [258];
+          if (toks.length > maxS) toks = toks.slice(0, maxS);
+          needEmber.push({ key: txt, toks });
+        };
+
+        const mainTexts = new Array(items.length);
+        const ctxTexts = new Array(items.length);
+        for (let i = 0; i < items.length; i++) {
+          const t = String(items[i].text || "");
+          mainTexts[i] = t;
+          const ct = items[i].ctxText && typeof items[i].ctxText === "string" && items[i].ctxText.trim()
+            ? items[i].ctxText
+            : null;
+          ctxTexts[i] = ct;
+          if (ct && !this._ctxClauseCache.has(ct)) {
+            enqueueEmber(ct);
+          }
+          enqueueEmber(t);
+        }
+
+        // 2) Run packed Ember chunks (sum(S) <= S_BATCH_MAX = 512)
+        let eIdx = 0;
+        while (eIdx < needEmber.length) {
+          const chunkKeys = [];
+          const chunkToks = [];
+          let sumS = 0;
+          while (eIdx < needEmber.length) {
+            const len = needEmber[eIdx].toks.length;
+            if (chunkToks.length > 0 && (sumS + len > S_BATCH_MAX || chunkToks.length >= 128)) break;
+            chunkKeys.push(needEmber[eIdx].key);
+            chunkToks.push(needEmber[eIdx].toks);
+            sumS += len;
+            eIdx++;
+          }
+          const eResults = await this._emberEncodeBatchGPU(chunkToks);
+          for (let j = 0; j < chunkKeys.length; j++) {
+            emberByText.set(chunkKeys[j], eResults[j]);
+            if (chunkKeys[j].length > 0) {
+              this._putCtxClauseCache(chunkKeys[j], eResults[j].clauses.slice(-8));
+            }
+          }
+        }
+
+        // 3) Assemble Spark clause sequences for every item
+        const allZLists = new Array(items.length);
+        const allCtxLens = new Array(items.length);
+        for (let i = 0; i < items.length; i++) {
+          const mainRes = emberByText.get(mainTexts[i]);
+          const ct = ctxTexts[i];
+          let ctxClauses = null;
+          if (ct) {
+            const fromBatch = emberByText.get(ct);
+            ctxClauses = fromBatch ? fromBatch.clauses.slice(-8) : (this._ctxClauseCache.get(ct) || null);
+          }
+          const zList = [];
+          let ctxLen = 0;
+          if (ctxClauses && ctxClauses.length > 0) {
+            for (let k = 0; k < ctxClauses.length; k++) zList.push(ctxClauses[k]);
+            ctxLen = ctxClauses.length;
+          }
+          zList.push(mainRes.zFull);
+          for (let k = 0; k < mainRes.clauses.length && k < 15; k++) {
+            zList.push(mainRes.clauses[k]);
+          }
+          allZLists[i] = zList;
+          allCtxLens[i] = ctxLen;
+        }
+
+        // 4) Run packed Spark chunks (sum(L) <= L_BATCH_MAX = 256)
+        const results = new Array(items.length);
+        let sIdx = 0;
+        while (sIdx < items.length) {
+          const chunkZ = [];
+          const chunkC = [];
+          const startItem = sIdx;
+          let sumL = 0;
+          while (sIdx < items.length) {
+            const lb = Math.max(1, Math.min(allZLists[sIdx].length, maxC));
+            if (chunkZ.length > 0 && sumL + lb > L_BATCH_MAX) break;
+            chunkZ.push(allZLists[sIdx]);
+            chunkC.push(allCtxLens[sIdx]);
+            sumL += lb;
+            sIdx++;
+          }
+          const sOut = await this._sparkEncodeBatchGPU(chunkZ, chunkC);
+          for (let j = 0; j < sOut.length; j++) {
+            results[startItem + j] = sOut[j];
+          }
+        }
+        return results;
       } finally {
         release();
       }

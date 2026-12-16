@@ -360,8 +360,13 @@
       updateTokenDisplays();
       renderSessionList();
       scheduleEmberStatsRefresh();
-      if (EmberMemory && store.settings.emberEnabled && getActiveNeuralInfo()?.runtime?.loaded) {
-        EmberMemory.scheduleBackgroundNeuralIndex(session, store.settings);
+      if (EmberMemory && store.settings.emberEnabled) {
+        EmberMemory.hydrateSessionFromCache?.(session).then(() => {
+          updateEmberEncodingProgressUI();
+          if (getActiveNeuralInfo()?.runtime?.loaded) {
+            EmberMemory.scheduleBackgroundNeuralIndex(session, store.settings);
+          }
+        });
       }
     }
 
@@ -1397,7 +1402,9 @@ for await (const chunk of response) {
       // 2) Update sidebar neural status bar & top toolbar badge when model is loaded (not downloading)
       if (info && neural && neural.loaded && !neural.loadingPromise && emberNeuralStatus) {
         const st = neural.getStatus();
-        const devTag = st.gpuReady ? `WebGPU (${st.adapterName || "GPU"})` : "CPU";
+        const devTag = st.gpuReady
+          ? `WebGPU (${st.adapterName || "GPU"})`
+          : (st.error ? `CPU (${st.error})` : "CPU");
         if (total > 0 && done < total) {
           const phase = donePages < totalPages
             ? `pages ${donePages}/${totalPages}`
@@ -1795,6 +1802,9 @@ for await (const chunk of response) {
       emberModal.hidden = false;
       renderEmberModalActiveTab();
       updateEmberEncodingProgressUI();
+      EmberMemory?.hydrateSessionFromCache?.(store.getActiveSession()).then(() => {
+        if (!emberModal.hidden) updateEmberEncodingProgressUI();
+      });
       if (tab === "search") $("ember-search-input").focus();
     }
 
