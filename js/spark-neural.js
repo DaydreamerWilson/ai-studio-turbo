@@ -20,11 +20,12 @@
 
   const EMBER_URL_DEFAULT = "models/ember_v7_enc_int8.bin";
   const SPARK_URL_DEFAULT = "models/spark_v4_int8.bin";
-  const CACHE_NAME = "ember-v7-spark-v4-weights-v1";
+  const CACHE_NAME = "ember-v7-spark-v41-weights-v1";
   const OBSOLETE_CACHES = [
     "ember-v4-weights-v1",
     "ember-v5-weights-v1",
     "spark-v31-weights-v1",
+    "ember-v7-spark-v4-weights-v1",
   ];
   const SPECIAL_TOKENS = [
     ["<|system|>", 256],
@@ -590,11 +591,11 @@
 
       this.loadingPromise = (async () => {
         try {
-          if (onProgress) onProgress({ stage: "Checking browser cache for Ember v7 + Spark v4…", pct: 2 });
+          if (onProgress) onProgress({ stage: "Checking browser cache for Ember v7 + Spark v4.1…", pct: 2 });
           const eBuf = await this._fetchWithCache(eUrl, 72890000, "Ember v7 INT8", 2, 50, onProgress);
-          const sBuf = await this._fetchWithCache(sUrl, 65320000, "Spark v4 INT8", 50, 86, onProgress);
+          const sBuf = await this._fetchWithCache(sUrl, 65320000, "Spark v4.1 INT8", 50, 86, onProgress);
 
-          if (onProgress) onProgress({ stage: "Parsing Ember v7 + Spark v4 weights…", pct: 88 });
+          if (onProgress) onProgress({ stage: "Parsing Ember v7 + Spark v4.1 weights…", pct: 88 });
           await new Promise((r) => setTimeout(r, 0));
           this.loadFromArrayBuffers(eBuf, sBuf);
 
@@ -607,14 +608,14 @@
           if (onProgress) {
             onProgress({
               stage: this.gpuReady
-                ? `Ember v7 + Spark v4 Ready · WebGPU (${this.adapterName})`
-                : "Ember v7 + Spark v4 Ready · CPU INT8",
+                ? `Ember v7 + Spark v4.1 Ready · WebGPU (${this.adapterName})`
+                : "Ember v7 + Spark v4.1 Ready · CPU INT8",
               pct: 100,
             });
           }
           return true;
         } catch (err) {
-          this.lastError = err?.message || "Failed to load Ember v7 + Spark v4";
+          this.lastError = err?.message || "Failed to load Ember v7 + Spark v4.1";
           this.loaded = false;
           throw err;
         } finally {

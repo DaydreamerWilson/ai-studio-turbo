@@ -619,10 +619,11 @@
       }
       this.dbPromise = new Promise((resolve) => {
         try {
-          // Reclaim superseded Ember v4 / v5 / Spark v3.1 vector stores (prevents mixing old 1024-D vectors with v7+v4!)
+          // Reclaim superseded vector stores (prevents mixing old Spark v4 vectors with Spark v4.1!)
           try { indexedDB.deleteDatabase("ember-v4-vec-cache"); } catch {}
           try { indexedDB.deleteDatabase("ember-v5-vec-cache"); } catch {}
-          const req = indexedDB.open("ember-v7-spark-v4-vec-cache", 1);
+          try { indexedDB.deleteDatabase("ember-v7-spark-v4-vec-cache"); } catch {}
+          const req = indexedDB.open("ember-v7-spark-v41-vec-cache", 1);
           req.onupgradeneeded = () => {
             const db = req.result;
             if (!db.objectStoreNames.contains("vecs")) {
@@ -2315,7 +2316,7 @@
     _getNeuralRuntime(mode) {
       const m = mode || "spark-v4-webgpu";
       if ((m === "spark-v4-webgpu" || m === "spark-v3-webgpu" || m === "ember-v4-webgpu") && AIStudio.SparkNeural) {
-        return { runtime: AIStudio.SparkNeural, name: "Ember v7 + Spark v4 INT8" };
+        return { runtime: AIStudio.SparkNeural, name: "Ember v7 + Spark v4.1 INT8" };
       }
       return null;
     }

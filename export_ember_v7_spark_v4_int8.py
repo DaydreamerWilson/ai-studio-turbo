@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 DEFAULT_EMBER_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\ember_v7_split_d1024_6e4d.nemb2")
-DEFAULT_SPARK_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\spark_v4_v7_6l_d1024_r1024.nspark")
+DEFAULT_SPARK_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\spark_v41_v7_kw_6l_d1024_r1024.nspark")
 DEFAULT_EMBER_OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\ember_v7_enc_int8.bin")
 DEFAULT_SPARK_OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\spark_v4_int8.bin")
 PARITY_REF_OUT    = Path(r"C:\Users\wilso\.gemini\antigravity-cli\brain\381a770c-598a-4303-8ee9-97b4125e1b3e\scratch\ember_v7_spark_v4_web_parity_ref.json")

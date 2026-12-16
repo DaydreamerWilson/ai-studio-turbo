@@ -1221,7 +1221,7 @@ for await (const chunk of response) {
 
     function getEmberBrandLabel(mode = store.settings.emberMode) {
       const m = mode || "spark-v4-webgpu";
-      if (m === "spark-v4-webgpu" || m === "spark-v3-webgpu" || m === "ember-v4-webgpu") return "Ember v7 + Spark v4";
+      if (m === "spark-v4-webgpu" || m === "spark-v3-webgpu" || m === "ember-v4-webgpu") return "Ember v7 + Spark v4.1";
       if (m === "local-cuda") return "Ember Local CUDA";
       if (m === "gemini") return "Ember Gemini Dense";
       return "Ember Hybrid";
@@ -1896,8 +1896,8 @@ for await (const chunk of response) {
         return {
           mode: "spark-v4-webgpu",
           runtime: AIStudio.SparkNeural || null,
-          shortName: "Ember v7 + Spark v4 INT8",
-          idleText: "Ember v7 + Spark v4 INT8 (131.8 MiB · cached once)",
+          shortName: "Ember v7 + Spark v4.1 INT8",
+          idleText: "Ember v7 + Spark v4.1 INT8 (131.8 MiB · cached once)",
           loadArgs: ["models/ember_v7_enc_int8.bin", "models/spark_v4_int8.bin"],
         };
       }
