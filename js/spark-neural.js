@@ -249,6 +249,8 @@
     }
 
     // ---- 2. Dense Packed-INT8 MatMul [S, in_d] @ [out_d, in_d]^T + optional bias + optional residual ----
+    // 8-token register-tiled over S: each thread loads each packed u32 weight ONCE and reuses it across up to 8 tokens!
+    // Cuts VRAM weight traffic by 8x (~7.68 GB -> ~0.96 GB per page) with identical fp32 dot-product order!
     struct DenseParams { S: u32, in_d: u32, out_d: u32, flags: u32 }; // bit0=has_bias, bit1=has_res
     @group(0) @binding(0) var<uniform> dn_p : DenseParams;
     @group(0) @binding(1) var<storage, read> dn_x : array<vec4<f32>>;
@@ -260,32 +262,113 @@
 
     @compute @workgroup_size(64)
     fn k_dense_int8(@builtin(global_invocation_id) gid : vec3<u32>) {
+      let t_blocks = (dn_p.S + 7u) >> 3u;
       let idx = gid.x;
-      if (idx >= dn_p.S * dn_p.out_d) { return; }
-      let t = idx / dn_p.out_d;
-      let o = idx - t * dn_p.out_d;
+      if (idx >= t_blocks * dn_p.out_d) { return; }
+      let tb = idx / dn_p.out_d;
+      let o = idx - tb * dn_p.out_d;
+      let t0 = tb << 3u;
+      let S = dn_p.S;
+      let out_d = dn_p.out_d;
       let w_in = dn_p.in_d >> 2u;
-      let x_base = t * w_in;
       let w_base = o * w_in;
-      var acc : f32 = 0.0;
-      for (var w = 0u; w < w_in; w = w + 1u) {
-        let p = bitcast<i32>(dn_wq[w_base + w]);
-        let v = vec4<f32>(
-          f32(extractBits(p, 0u, 8u)),
-          f32(extractBits(p, 8u, 8u)),
-          f32(extractBits(p, 16u, 8u)),
-          f32(extractBits(p, 24u, 8u))
-        );
-        acc = acc + dot(dn_x[x_base + w], v);
+      let has_bias = (dn_p.flags & 1u) != 0u;
+      let has_res = (dn_p.flags & 2u) != 0u;
+      let scale = dn_ws[o];
+      var bias : f32 = 0.0;
+      if (has_bias) { bias = dn_bias[o]; }
+
+      if (t0 + 7u < S) {
+        let xb0 = t0 * w_in;
+        let xb1 = xb0 + w_in;
+        let xb2 = xb1 + w_in;
+        let xb3 = xb2 + w_in;
+        let xb4 = xb3 + w_in;
+        let xb5 = xb4 + w_in;
+        let xb6 = xb5 + w_in;
+        let xb7 = xb6 + w_in;
+        var a0 : f32 = 0.0;
+        var a1 : f32 = 0.0;
+        var a2 : f32 = 0.0;
+        var a3 : f32 = 0.0;
+        var a4 : f32 = 0.0;
+        var a5 : f32 = 0.0;
+        var a6 : f32 = 0.0;
+        var a7 : f32 = 0.0;
+        for (var w = 0u; w < w_in; w = w + 1u) {
+          let p = bitcast<i32>(dn_wq[w_base + w]);
+          let v = vec4<f32>(
+            f32(extractBits(p, 0u, 8u)),
+            f32(extractBits(p, 8u, 8u)),
+            f32(extractBits(p, 16u, 8u)),
+            f32(extractBits(p, 24u, 8u))
+          );
+          a0 = a0 + dot(dn_x[xb0 + w], v);
+          a1 = a1 + dot(dn_x[xb1 + w], v);
+          a2 = a2 + dot(dn_x[xb2 + w], v);
+          a3 = a3 + dot(dn_x[xb3 + w], v);
+          a4 = a4 + dot(dn_x[xb4 + w], v);
+          a5 = a5 + dot(dn_x[xb5 + w], v);
+          a6 = a6 + dot(dn_x[xb6 + w], v);
+          a7 = a7 + dot(dn_x[xb7 + w], v);
+        }
+        let yb0 = t0 * out_d + o;
+        let yb1 = yb0 + out_d;
+        let yb2 = yb1 + out_d;
+        let yb3 = yb2 + out_d;
+        let yb4 = yb3 + out_d;
+        let yb5 = yb4 + out_d;
+        let yb6 = yb5 + out_d;
+        let yb7 = yb6 + out_d;
+        var v0 = a0 * scale + bias;
+        var v1 = a1 * scale + bias;
+        var v2 = a2 * scale + bias;
+        var v3 = a3 * scale + bias;
+        var v4 = a4 * scale + bias;
+        var v5 = a5 * scale + bias;
+        var v6 = a6 * scale + bias;
+        var v7 = a7 * scale + bias;
+        if (has_res) {
+          v0 = v0 + dn_res[yb0];
+          v1 = v1 + dn_res[yb1];
+          v2 = v2 + dn_res[yb2];
+          v3 = v3 + dn_res[yb3];
+          v4 = v4 + dn_res[yb4];
+          v5 = v5 + dn_res[yb5];
+          v6 = v6 + dn_res[yb6];
+          v7 = v7 + dn_res[yb7];
+        }
+        dn_y[yb0] = v0;
+        dn_y[yb1] = v1;
+        dn_y[yb2] = v2;
+        dn_y[yb3] = v3;
+        dn_y[yb4] = v4;
+        dn_y[yb5] = v5;
+        dn_y[yb6] = v6;
+        dn_y[yb7] = v7;
+      } else {
+        let n_rem = S - t0;
+        var a : array<f32, 8>;
+        for (var k = 0u; k < n_rem; k = k + 1u) { a[k] = 0.0; }
+        for (var w = 0u; w < w_in; w = w + 1u) {
+          let p = bitcast<i32>(dn_wq[w_base + w]);
+          let v = vec4<f32>(
+            f32(extractBits(p, 0u, 8u)),
+            f32(extractBits(p, 8u, 8u)),
+            f32(extractBits(p, 16u, 8u)),
+            f32(extractBits(p, 24u, 8u))
+          );
+          for (var k = 0u; k < n_rem; k = k + 1u) {
+            a[k] = a[k] + dot(dn_x[(t0 + k) * w_in + w], v);
+          }
+        }
+        for (var k = 0u; k < n_rem; k = k + 1u) {
+          let yi = (t0 + k) * out_d + o;
+          var val = a[k] * scale + bias;
+          if (has_res) { val = val + dn_res[yi]; }
+          dn_y[yi] = val;
+        }
       }
-      var val = acc * dn_ws[o];
-      if ((dn_p.flags & 1u) != 0u) {
-        val = val + dn_bias[o];
-      }
-      if ((dn_p.flags & 2u) != 0u) {
-        val = val + dn_res[idx];
-      }
-      dn_y[idx] = val;
     }
 
     // ---- 3. Half-Split RoPE in-place [S, H, dh] ----
@@ -997,32 +1080,49 @@
       const emb = this._lookupEmbeddings(tokens);
       dev.queue.writeBuffer(act.cur, 0, emb.buffer, emb.byteOffset, emb.byteLength);
 
+      const tBlocks = (S + 7) >>> 3;
+      const gDD = Math.ceil((tBlocks * D) / 64);
+      const gDF = Math.ceil((tBlocks * F) / 64);
+      const gSwi = Math.ceil((S * F) / 64);
+      const gRope = Math.ceil((S * H * (dh >>> 1)) / 64);
+      const splitLayer = ec.enc_layers >>> 1;
+
+      const encodeLayerRange = (pass, lStart, lEnd) => {
+        for (let l = lStart; l < lEnd; l++) {
+          const lb = BG.eLayers[l];
+          pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms1); pass.dispatchWorkgroups(S);
+          pass.setPipeline(P.dense);
+          pass.setBindGroup(0, lb.wq); pass.dispatchWorkgroups(gDD);
+          pass.setBindGroup(0, lb.wk); pass.dispatchWorkgroups(gDD);
+          pass.setBindGroup(0, lb.wv); pass.dispatchWorkgroups(gDD);
+          pass.setPipeline(P.rope);
+          pass.setBindGroup(0, BG.eRopeQ); pass.dispatchWorkgroups(gRope);
+          pass.setBindGroup(0, BG.eRopeK); pass.dispatchWorkgroups(gRope);
+          pass.setPipeline(P.mha); pass.setBindGroup(0, BG.eMha); pass.dispatchWorkgroups(S, H);
+          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wo); pass.dispatchWorkgroups(gDD);
+          pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms2); pass.dispatchWorkgroups(S);
+          pass.setPipeline(P.dense);
+          pass.setBindGroup(0, lb.wgate); pass.dispatchWorkgroups(gDF);
+          pass.setBindGroup(0, lb.wup); pass.dispatchWorkgroups(gDF);
+          pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.eSwi); pass.dispatchWorkgroups(gSwi);
+          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wdown); pass.dispatchWorkgroups(gDD);
+        }
+      };
+
+      // Split into 2 lighter command submits so browser compositor can interleave frames smoothly!
+      if (splitLayer > 0) {
+        const enc1 = dev.createCommandEncoder();
+        const pass1 = enc1.beginComputePass();
+        encodeLayerRange(pass1, 0, splitLayer);
+        pass1.end();
+        dev.queue.submit([enc1.finish()]);
+      }
+
       const enc = dev.createCommandEncoder();
       const pass = enc.beginComputePass();
-      const gDD = Math.ceil((S * D) / 64);
-      const gDF = Math.ceil((S * F) / 64);
-      const gRope = Math.ceil((S * H * (dh >>> 1)) / 64);
-      for (let l = 0; l < ec.enc_layers; l++) {
-        const lb = BG.eLayers[l];
-        pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms1); pass.dispatchWorkgroups(S);
-        pass.setPipeline(P.dense);
-        pass.setBindGroup(0, lb.wq); pass.dispatchWorkgroups(gDD);
-        pass.setBindGroup(0, lb.wk); pass.dispatchWorkgroups(gDD);
-        pass.setBindGroup(0, lb.wv); pass.dispatchWorkgroups(gDD);
-        pass.setPipeline(P.rope);
-        pass.setBindGroup(0, BG.eRopeQ); pass.dispatchWorkgroups(gRope);
-        pass.setBindGroup(0, BG.eRopeK); pass.dispatchWorkgroups(gRope);
-        pass.setPipeline(P.mha); pass.setBindGroup(0, BG.eMha); pass.dispatchWorkgroups(S, H);
-        pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wo); pass.dispatchWorkgroups(gDD);
-        pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms2); pass.dispatchWorkgroups(S);
-        pass.setPipeline(P.dense);
-        pass.setBindGroup(0, lb.wgate); pass.dispatchWorkgroups(gDF);
-        pass.setBindGroup(0, lb.wup); pass.dispatchWorkgroups(gDF);
-        pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.eSwi); pass.dispatchWorkgroups(gDF);
-        pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wdown); pass.dispatchWorkgroups(gDD);
-      }
+      encodeLayerRange(pass, splitLayer, ec.enc_layers);
       pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, BG.eFinalNorm); pass.dispatchWorkgroups(S);
-      pass.setPipeline(P.dense); pass.setBindGroup(0, BG.eCut); pass.dispatchWorkgroups(Math.ceil((S * Dcut) / 64));
+      pass.setPipeline(P.dense); pass.setBindGroup(0, BG.eCut); pass.dispatchWorkgroups(Math.ceil((tBlocks * Dcut) / 64));
       pass.end();
 
       const normBytes = S * D * 4;
@@ -1135,7 +1235,7 @@
       const pass = enc.beginComputePass();
       pass.setPipeline(this.pipelines.dense);
       pass.setBindGroup(0, this.gpuBG.eSem);
-      pass.dispatchWorkgroups(Math.ceil((K * Dsem) / 64));
+      pass.dispatchWorkgroups(Math.ceil((((K + 7) >>> 3) * Dsem) / 64));
       pass.end();
       const semBytes = K * Dsem * 4;
       enc.copyBufferToBuffer(act.norm, 0, act.readNorm, 0, semBytes);
@@ -1286,8 +1386,10 @@
 
       const enc = dev.createCommandEncoder();
       const pass = enc.beginComputePass();
-      const gDD = Math.ceil((L * D) / 64);
-      const gDF = Math.ceil((L * F) / 64);
+      const lBlocks = (L + 7) >>> 3;
+      const gDD = Math.ceil((lBlocks * D) / 64);
+      const gDF = Math.ceil((lBlocks * F) / 64);
+      const gSwi = Math.ceil((L * F) / 64);
       const gRope = Math.ceil((L * H * (dh >>> 1)) / 64);
       pass.setPipeline(P.dense); pass.setBindGroup(0, BG.sIn); pass.dispatchWorkgroups(gDD);
       if (C > 0) {
@@ -1311,7 +1413,7 @@
         pass.setPipeline(P.dense);
         pass.setBindGroup(0, lb.wgate); pass.dispatchWorkgroups(gDF);
         pass.setBindGroup(0, lb.wup); pass.dispatchWorkgroups(gDF);
-        pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.sSwi); pass.dispatchWorkgroups(gDF);
+        pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.sSwi); pass.dispatchWorkgroups(gSwi);
         pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wdown); pass.dispatchWorkgroups(gDD);
       }
       pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, BG.sFinalNorm); pass.dispatchWorkgroups(L);

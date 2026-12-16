@@ -90,9 +90,11 @@
     const apiKeyInput = $("api-key-input");
     const engineModePill = $("engine-mode-pill");
 
-    // Ember v5 Memory controls
+    // Ember Memory controls
     const emberBtn = $("ember-btn");
     const emberBtnLabel = $("ember-btn-label");
+    const emberCardTitle = $("ember-card-title");
+    const emberModalTitle = $("ember-modal-title");
     const emberEnabledToggle = $("ember-enabled-toggle");
     const emberStatusChip = $("ember-status-chip");
     const emberSettingsBody = $("ember-settings-body");
@@ -121,6 +123,9 @@
     let activeEmberTab = "overview";
     let activeFactCat = "ALL";
     let emberRefreshTimer = null;
+    let emberLedgerFilterTimer = null;
+    let emberLedgerShowAll = false;
+    let emberPreviewSeq = 0;
     let emberSearchAbort = null;
     let emberSearchSeq = 0;
     let emberNeuralLoadFailed = false;
@@ -407,10 +412,14 @@
       engineModePill.textContent = hasKey ? "Live Gemini API" : "Local Simulator";
       engineModePill.classList.toggle("live", hasKey);
 
-      // Sync Ember v5 Memory settings
+      // Sync Ember Memory settings & dynamic version branding
       const emberOn = Boolean(s.emberEnabled);
+      const emberBrand = getEmberBrandLabel(s.emberMode);
       const effDelivery = EmberMemory ? EmberMemory.resolveDeliveryMode(s) : "native";
       const deliveryChip = effDelivery === "tool" ? "Active · Tool" : "Active · Native";
+      if (emberCardTitle) emberCardTitle.textContent = emberBrand;
+      if (emberModalTitle) emberModalTitle.textContent = `${emberBrand} Memory`;
+      emberBtn.title = `${emberBrand} Memory Inspector — Concept Pages, Fact Ledger & Live Search`;
       emberEnabledToggle.checked = emberOn;
       emberStatusChip.textContent = emberOn ? deliveryChip : "Off";
       emberStatusChip.classList.toggle("active", emberOn);
@@ -593,6 +602,9 @@
         activeAbort = null;
         store.scheduleSave(store.getActiveSession());
         syncWorkspace({ preserveStickiness: true });
+        if (EmberMemory && store.settings.emberEnabled && emberModal.hidden) {
+          EmberMemory.scheduleBackgroundNeuralIndex(store.getActiveSession(), store.settings);
+        }
       }
     }
 
@@ -1206,6 +1218,15 @@ for await (const chunk of response) {
       return `${r.toFixed(1)}×`;
     }
 
+    function getEmberBrandLabel(mode = store.settings.emberMode) {
+      const m = mode || "spark-v3-webgpu";
+      if (m === "spark-v3-webgpu") return "Ember v6.2 + Spark v3.1";
+      if (m === "ember-v4-webgpu") return "Ember v5";
+      if (m === "local-cuda") return "Ember Local CUDA";
+      if (m === "gemini") return "Ember Gemini Dense";
+      return "Ember Hybrid";
+    }
+
     function scheduleEmberStatsRefresh() {
       if (!EmberMemory) return;
       clearTimeout(emberRefreshTimer);
@@ -1215,7 +1236,7 @@ for await (const chunk of response) {
         if (!emberModal.hidden && activeEmberTab !== "search") {
           renderEmberModalActiveTab();
         }
-      }, 120);
+      }, 180);
     }
 
     function renderEmberStatsFromMeta(meta) {
@@ -1302,8 +1323,10 @@ for await (const chunk of response) {
 
     async function refreshEmberOverviewPreview() {
       if (!EmberMemory) return;
+      const previewSeq = ++emberPreviewSeq;
       const session = store.getActiveSession();
       const previewEl = $("ember-payload-preview");
+      const brandLabel = getEmberBrandLabel(store.settings.emberMode);
       if (!session || session.turns.length === 0) {
         refreshEmberSummaryUI();
         $("ember-stat-compression").textContent = "1.0×";
@@ -1318,26 +1341,17 @@ for await (const chunk of response) {
         $("ember-seg-ledger").style.width = "0%";
         $("ember-seg-retrieved").style.width = "0%";
         previewEl.textContent =
-          "Add turns to this session or run a Stress Lab test (+1M Tokens) to preview Ember v5's compressed context payload.";
+          `Add turns to this session or run a Stress Lab test (+1M Tokens) to preview ${brandLabel}'s compressed context payload.`;
         return;
       }
 
-      // Preview locally without spending Gemini API quota (uses loaded Ember/Spark neural encoder if ready!)
-      const activeNeural = getActiveNeuralInfo(store.settings.emberMode);
-      const neuralReady = Boolean(activeNeural?.runtime?.loaded);
-      const previewSettings = {
-        ...store.settings,
-        emberMode:
-          store.settings.emberMode === "gemini" ||
-          (Boolean(activeNeural) && !neuralReady)
-            ? "hybrid"
-            : store.settings.emberMode,
-      };
+      // Instant <1ms local preview without spending Gemini API quota or blocking WebGPU
       const pack = await EmberMemory.buildCompressedContext({
         session,
-        settings: previewSettings,
+        settings: store.settings,
         previewOnly: true,
       });
+      if (previewSeq !== emberPreviewSeq) return;
       renderEmberStatsFromMeta(pack.meta);
 
       const sysPreviewStr = pack.systemInstruction
@@ -1364,7 +1378,7 @@ for await (const chunk of response) {
         : "--- systemInstruction (Canonical Ledger + Origin Anchors + Top-K Retrieved Scenes) ---";
 
       previewEl.textContent =
-        `=== EMBER v5 PAYLOAD [${isToolMode ? "ON-DEMAND TOOL" : "NATIVE FEED"}] (${pack.meta.fullTokens.toLocaleString()} -> ${pack.meta.sentTokens.toLocaleString()} tok | ${formatCompactRatio(pack.meta.savingsRatio)}) ===\n\n` +
+        `=== ${brandLabel.toUpperCase()} PAYLOAD [${isToolMode ? "ON-DEMAND TOOL" : "NATIVE FEED"}] (${pack.meta.fullTokens.toLocaleString()} -> ${pack.meta.sentTokens.toLocaleString()} tok | ${formatCompactRatio(pack.meta.savingsRatio)}) ===\n\n` +
         `${sysHeader}\n` +
         `${sysPreviewStr}${toolsSection}\n\n` +
         `--- contents (Tier-1 Hot Sliding Window: ${pack.contents.length} turns, ${pack.meta.hotTokens.toLocaleString()} tok) ---\n` +
@@ -1393,31 +1407,38 @@ for await (const chunk of response) {
         return;
       }
 
-      listEl.innerHTML = filtered
-        .slice()
-        .reverse()
-        .map((f) => {
-          const isPinned = Boolean(f.pinned || f.manual);
-          const catClass = `cat-${String(f.category || "ENTITY").toLowerCase()}`;
-          return `
-            <div class="ember-fact-row ${isPinned ? "pinned" : ""}" data-fact-id="${Markdown.escapeHtml(f.id)}">
-              <div class="ember-fact-main">
-                <div class="ember-fact-head">
-                  <span class="ember-cat-badge ${catClass}">${Markdown.escapeHtml(f.category)}</span>
-                  ${isPinned ? '<span class="ember-cat-badge cat-pinned">PINNED</span>' : ""}
-                  <strong class="ember-fact-key">${Markdown.escapeHtml(f.key)}</strong>
-                  <span class="ember-fact-turn">Turn ${f.sourceTurn + 1}</span>
+      const ordered = filtered.slice().reverse();
+      const LEDGER_DOM_CAP = 120;
+      const visible = emberLedgerShowAll ? ordered : ordered.slice(0, LEDGER_DOM_CAP);
+      const hiddenCount = ordered.length - visible.length;
+
+      listEl.innerHTML =
+        visible
+          .map((f) => {
+            const isPinned = Boolean(f.pinned || f.manual);
+            const catClass = `cat-${String(f.category || "ENTITY").toLowerCase()}`;
+            return `
+              <div class="ember-fact-row ${isPinned ? "pinned" : ""}" data-fact-id="${Markdown.escapeHtml(f.id)}">
+                <div class="ember-fact-main">
+                  <div class="ember-fact-head">
+                    <span class="ember-cat-badge ${catClass}">${Markdown.escapeHtml(f.category)}</span>
+                    ${isPinned ? '<span class="ember-cat-badge cat-pinned">PINNED</span>' : ""}
+                    <strong class="ember-fact-key">${Markdown.escapeHtml(f.key)}</strong>
+                    <span class="ember-fact-turn">Turn ${f.sourceTurn + 1}</span>
+                  </div>
+                  <div class="ember-fact-val">${Markdown.escapeHtml(f.value)}</div>
                 </div>
-                <div class="ember-fact-val">${Markdown.escapeHtml(f.value)}</div>
+                <div class="ember-fact-actions">
+                  <button type="button" class="turn-action-btn" data-fact-pin="${Markdown.escapeHtml(f.id)}">${isPinned ? "Unpin" : "Pin"}</button>
+                  <button type="button" class="turn-action-btn danger" data-fact-del="${Markdown.escapeHtml(f.id)}">Delete</button>
+                </div>
               </div>
-              <div class="ember-fact-actions">
-                <button type="button" class="turn-action-btn" data-fact-pin="${Markdown.escapeHtml(f.id)}">${isPinned ? "Unpin" : "Pin"}</button>
-                <button type="button" class="turn-action-btn danger" data-fact-del="${Markdown.escapeHtml(f.id)}">Delete</button>
-              </div>
-            </div>
-          `;
-        })
-        .join("");
+            `;
+          })
+          .join("") +
+        (hiddenCount > 0
+          ? `<button type="button" class="toolbar-btn ember-show-all-btn" data-ledger-show-all="1">Show remaining ${hiddenCount.toLocaleString()} facts (${ordered.length.toLocaleString()} total)</button>`
+          : "");
     }
 
     function renderEmberSearchHits(hits, resultsEl) {
@@ -1466,7 +1487,7 @@ for await (const chunk of response) {
       const q = (queryText || "").trim();
       if (!q) {
         emberLastSearchKey = "";
-        metaEl.textContent = "Enter a query to run Ember v5 hybrid INT8 semantic + BM25 retrieval across all turns.";
+        metaEl.textContent = `Enter a query to run ${getEmberBrandLabel()} hybrid INT8 semantic + BM25 retrieval across all turns.`;
         resultsEl.innerHTML = "";
         return;
       }
@@ -1562,13 +1583,35 @@ for await (const chunk of response) {
     function closeEmberModal() {
       cancelEmberLiveSearch();
       emberModal.hidden = true;
+      if (EmberMemory && typeof EmberMemory.setUiBusy === "function") {
+        EmberMemory.setUiBusy(false);
+        if (store.settings.emberEnabled && !isStreaming) {
+          EmberMemory.scheduleBackgroundNeuralIndex(store.getActiveSession(), store.settings);
+        }
+      }
     }
 
     function openEmberModal(tab = "overview") {
       activeEmberTab = tab;
+      emberLedgerShowAll = false;
+      if (EmberMemory && typeof EmberMemory.setUiBusy === "function") {
+        EmberMemory.setUiBusy(true);
+      }
+      if (emberModalTitle) {
+        emberModalTitle.textContent = `${getEmberBrandLabel()} Memory`;
+      }
       emberModal.hidden = false;
       renderEmberModalActiveTab();
       if (tab === "search") $("ember-search-input").focus();
+    }
+
+    // Pause background neural GPU/CPU slices while user is actively scrolling, typing, or tapping
+    if (EmberMemory && typeof EmberMemory.noteUserActivity === "function") {
+      const markActive = () => EmberMemory.noteUserActivity(1400);
+      window.addEventListener("wheel", markActive, { passive: true });
+      window.addEventListener("pointerdown", markActive, { passive: true });
+      window.addEventListener("keydown", markActive, { passive: true });
+      window.addEventListener("touchstart", markActive, { passive: true });
     }
 
     emberBtn.addEventListener("click", () => openEmberModal("overview"));
@@ -1593,7 +1636,8 @@ for await (const chunk of response) {
       store.settings.emberEnabled = emberEnabledToggle.checked;
       store.savePrefs();
       syncSettingsUI();
-      showToast(store.settings.emberEnabled ? "Ember v5 Memory enabled" : "Ember v5 Memory disabled (sending full context)");
+      const brand = getEmberBrandLabel();
+      showToast(store.settings.emberEnabled ? `${brand} Memory enabled` : `${brand} Memory disabled (sending full context)`);
     });
 
     emberBudgetSlider.addEventListener("input", () => {
@@ -1771,6 +1815,10 @@ for await (const chunk of response) {
       emberCudaUrlWrap.hidden = emberModeSelect.value !== "local-cuda";
       const isNeural = emberModeSelect.value === "spark-v3-webgpu" || emberModeSelect.value === "ember-v4-webgpu";
       if (emberNeuralBox) emberNeuralBox.hidden = !isNeural;
+      const brand = getEmberBrandLabel(emberModeSelect.value);
+      if (emberCardTitle) emberCardTitle.textContent = brand;
+      if (emberModalTitle) emberModalTitle.textContent = `${brand} Memory`;
+      emberBtn.title = `${brand} Memory Inspector — Concept Pages, Fact Ledger & Live Search`;
       store.savePrefs();
       updateEmberNeuralUI();
       if (isNeural) {
@@ -1819,13 +1867,18 @@ for await (const chunk of response) {
       const btn = e.target.closest("[data-fact-cat]");
       if (!btn) return;
       activeFactCat = btn.dataset.factCat;
+      emberLedgerShowAll = false;
       $("ember-ledger-cat-pills")
         .querySelectorAll("[data-fact-cat]")
         .forEach((b) => b.classList.toggle("active", b === btn));
       renderEmberLedgerTab();
     });
 
-    $("ember-ledger-filter").addEventListener("input", renderEmberLedgerTab);
+    $("ember-ledger-filter").addEventListener("input", () => {
+      clearTimeout(emberLedgerFilterTimer);
+      emberLedgerShowAll = false;
+      emberLedgerFilterTimer = setTimeout(renderEmberLedgerTab, 120);
+    });
 
     $("ember-add-fact-form").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -1845,6 +1898,11 @@ for await (const chunk of response) {
     });
 
     $("ember-ledger-list").addEventListener("click", (e) => {
+      if (e.target.closest("[data-ledger-show-all]")) {
+        emberLedgerShowAll = true;
+        renderEmberLedgerTab();
+        return;
+      }
       const pinBtn = e.target.closest("[data-fact-pin]");
       const delBtn = e.target.closest("[data-fact-del]");
       const session = store.getActiveSession();

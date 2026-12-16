@@ -1076,9 +1076,15 @@
         encoded++;
 
         if (onProgress) onProgress({ done: i + 1, total: todo.length });
-        // Yield briefly between pages so typing, scrolling, and clicks stay silky 60fps
+        // Yield a frame between pages so typing, scrolling, and clicks stay silky 60fps
         if (i + 1 < todo.length) {
-          await new Promise((r) => setTimeout(r, 0));
+          await new Promise((r) => {
+            if (typeof global.requestAnimationFrame === "function" && (!global.document || !global.document.hidden)) {
+              global.requestAnimationFrame(() => r());
+            } else {
+              setTimeout(r, 16);
+            }
+          });
         }
       }
       return encoded;
@@ -1773,13 +1779,31 @@
       }
     }
 
+    setUiBusy(busy) {
+      this._uiBusy = Boolean(busy);
+      if (this._uiBusy) {
+        this._bgIndexRunning = false;
+      }
+    }
+
+    noteUserActivity(cooldownMs = 1400) {
+      const until = Date.now() + Math.max(300, cooldownMs);
+      if (!this._userActiveUntil || until > this._userActiveUntil) {
+        this._userActiveUntil = until;
+      }
+    }
+
+    _isBackgroundPaused() {
+      return Boolean(this._streamingBusy || this._uiBusy);
+    }
+
     /**
      * Background idle neural indexer: quietly pre-encodes ALL pages (NO lexical gate!) into IndexedDB
-     * while the user reads or types, so distant zero-word-overlap semantic search scans 100% of history
-     * in <2 ms with zero send-time delay on both desktop and mobile!
+     * ONLY while the user is genuinely idle (never during streaming, scrolling, typing, or Ember modal!),
+     * so distant zero-word-overlap semantic search scans 100% of history in <2 ms with zero micro-stutter!
      */
     scheduleBackgroundNeuralIndex(session, settings, onProgress = null) {
-      if (!session || !settings?.emberEnabled || this._streamingBusy) return;
+      if (!session || !settings?.emberEnabled || this._isBackgroundPaused()) return;
       const mode = settings.emberMode || "spark-v3-webgpu";
       const nInfo = this._getNeuralRuntime(mode);
       if (!nInfo || !nInfo.runtime.loaded) return;
@@ -1795,9 +1819,21 @@
       const useGpu = settings.emberWebGPU !== false;
       const isMobile = this.isMobileDevice();
 
+      const scheduleNext = (delayMs) => {
+        if (this._bgIndexTimer) clearTimeout(this._bgIndexTimer);
+        this._bgIndexTimer = setTimeout(() => {
+          this._bgIndexTimer = null;
+          if (typeof global.requestIdleCallback === "function") {
+            global.requestIdleCallback(() => step(), { timeout: 1200 });
+          } else {
+            step();
+          }
+        }, delayMs);
+      };
+
       const step = async () => {
         try {
-          if (this._streamingBusy || !this._bgIndexRunning || this._bgIndexSessionId !== session.id || this._bgIndexMode !== mode) {
+          if (this._isBackgroundPaused() || !this._bgIndexRunning || this._bgIndexSessionId !== session.id || this._bgIndexMode !== mode) {
             this._bgIndexRunning = false;
             return;
           }
@@ -1805,12 +1841,20 @@
             this._bgIndexRunning = false;
             return;
           }
+          // Politely defer whenever user is actively scrolling, typing, or clicking (eliminates micro-stutter!)
+          const now = Date.now();
+          if (this._userActiveUntil && now < this._userActiveUntil) {
+            scheduleNext(Math.min(1600, this._userActiveUntil - now + 200));
+            return;
+          }
           idx._ensureNeuralDenseSpace(neural);
-          // Find next batch of unencoded pages (oldest first so evicted history is always 100% covered!)
+          // Find next single unencoded page (oldest first so evicted history is always 100% covered!)
           const pending = [];
-          const batchCap = isMobile ? 1 : 2;
-          for (let i = 0; i < idx.pages.length && pending.length < batchCap; i++) {
-            if (!idx.pages[i].denseQ) pending.push(i);
+          for (let i = 0; i < idx.pages.length; i++) {
+            if (!idx.pages[i].denseQ) {
+              pending.push(i);
+              break;
+            }
           }
           if (pending.length === 0) {
             this._bgIndexRunning = false;
@@ -1819,20 +1863,19 @@
           }
           await idx.encodeNeuralPages(pending, useGpu, null, null, {
             maxMs: isMobile ? 120 : 180,
-            maxNewPages: batchCap,
+            maxNewPages: 1,
           }, neural);
-          if (this._streamingBusy || !this._bgIndexRunning) return;
+          if (this._isBackgroundPaused() || !this._bgIndexRunning) return;
           if (onProgress) {
             onProgress({ done: idx.neuralEncodedCount, total: idx.pages.length, idleComplete: false });
           }
-          const delayMs = isMobile ? 160 : 80;
-          setTimeout(step, delayMs);
+          scheduleNext(isMobile ? 450 : 280);
         } catch {
           this._bgIndexRunning = false;
         }
       };
 
-      setTimeout(step, isMobile ? 900 : 600);
+      scheduleNext(isMobile ? 1500 : 1200);
     }
 
     /**
@@ -1971,7 +2014,7 @@
           name,
           args,
           queryMs,
-          backendUsed: "Ember v5 Fact Ledger",
+          backendUsed: "Ember Fact Ledger",
           hits: [],
           ledgerText: ledgerText || "",
           summary: `${idx.getStats().numFacts} tracked facts (${queryMs.toFixed(1)} ms)`,
@@ -2040,7 +2083,7 @@
           name,
           args,
           queryMs,
-          backendUsed: "Ember v5 Exhaustive Scan",
+          backendUsed: "Ember Exhaustive Scan",
           hits: [],
           ledgerText: "",
           summary: `${selected.length} mention(s) across ${epKeys.length} episode(s) (${queryMs.toFixed(1)} ms)`,
@@ -2060,7 +2103,7 @@
           name,
           args,
           queryMs,
-          backendUsed: "Ember v5 Episode Map",
+          backendUsed: "Ember Episode Map",
           hits: [],
           ledgerText: "",
           summary: `${eps.length} archived episode(s) (${queryMs.toFixed(1)} ms)`,
@@ -2096,7 +2139,7 @@
           name,
           args,
           queryMs,
-          backendUsed: "Ember v5 Verbatim Window",
+          backendUsed: "Ember Verbatim Window",
           hits: [],
           ledgerText: "",
           summary: `Turns ${startI + 1}–${endI + 1} verbatim (${queryMs.toFixed(1)} ms)`,
@@ -2213,7 +2256,7 @@
           });
           hits = qr.hits || [];
           queryMs = qr.queryMs || 0;
-          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v5 Neural")) {
+          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Neural") && !backendUsed.includes("Spark")) {
             backendUsed = `${backendUsed} · ${qr.computeDevice}`;
           }
         } else {
@@ -2324,7 +2367,7 @@
           const maxChars = Math.floor(hotTokenCap * 3.6);
           const head = Math.floor(maxChars * 0.65);
           const tail = maxChars - head;
-          text = `${t.content.slice(0, head)}\n\n[... Ember v5 archived middle of mega-turn into concept index ...]\n\n${t.content.slice(-tail)}`;
+          text = `${t.content.slice(0, head)}\n\n[... Ember archived middle of mega-turn into concept index ...]\n\n${t.content.slice(-tail)}`;
         }
         hotTurns.unshift({
           role: t.role === "user" ? "user" : "model",
@@ -2350,9 +2393,9 @@
 
         const manifestLines = [];
         if (toolsActive) {
-          manifestLines.push(`[EMBER v5 ON-DEMAND MEMORY TOOLS ACTIVE]`);
+          manifestLines.push(`[EMBER ON-DEMAND MEMORY TOOLS ACTIVE]`);
           manifestLines.push(
-            `Earlier conversation turns 1–${firstHotTurnIdx} (${stats.numPages.toLocaleString()} INT8 concept pages, ${stats.numFacts} tracked facts) are archived in Ember v5 instead of pre-loaded verbatim.`
+            `Earlier conversation turns 1–${firstHotTurnIdx} (${stats.numPages.toLocaleString()} INT8 concept pages, ${stats.numFacts} tracked facts) are archived in Ember Memory instead of pre-loaded verbatim.`
           );
           if (ambientLedger) {
             manifestLines.push(`\n[CANONICAL WORLD-STATE LEDGER — Authoritative canon]\n${ambientLedger}`);
@@ -2445,12 +2488,18 @@
         try {
           const useGpu = settings.emberWebGPU !== false;
           const isMobile = this.isMobileDevice();
-          if (!previewOnly && !neural.loaded && !neural.lastError) {
-            await neural.load();
-          }
-          if (neural.loaded) {
-            idx._ensureNeuralDenseSpace(neural);
-            if (!previewOnly) {
+          if (previewOnly) {
+            // Instant <1ms modal preview: NEVER trigger a neural forward pass or queue behind GPU!
+            const nst = neural.getStatus();
+            backendUsed = neural.loaded
+              ? `${nativeNeural.name} (${nst.gpuReady && useGpu ? (nst.adapterName || "WebGPU") : "CPU"})`
+              : `${nativeNeural.name} (cached preview)`;
+          } else {
+            if (!neural.loaded && !neural.lastError) {
+              await neural.load();
+            }
+            if (neural.loaded) {
+              idx._ensureNeuralDenseSpace(neural);
               // Snappy send-time JIT slice (<140ms mobile / <220ms desktop) so Send never stutters;
               // idle background indexer covers the rest smoothly once streaming finishes.
               const cands = idx.getTopCandidatePageIds(queryText, isMobile ? 3 : 6, firstHotTurnIdx);
@@ -2459,15 +2508,15 @@
                 maxNewPages: isMobile ? 1 : 2,
               }, neural);
               this.scheduleBackgroundNeuralIndex(session, settings);
-            }
-            if (idx.neuralEncodedCount > 0) {
-              denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu, neural);
-            }
-            if (denseQueryVec) {
-              const nst = neural.getStatus();
-              backendUsed = nst.gpuReady && useGpu
-                ? `${nativeNeural.name} (${nst.adapterName || "WebGPU"})`
-                : `${nativeNeural.name} (CPU)`;
+              if (idx.neuralEncodedCount > 0) {
+                denseQueryVec = await idx.encodeNeuralQuery(queryText, useGpu, neural);
+              }
+              if (denseQueryVec) {
+                const nst = neural.getStatus();
+                backendUsed = nst.gpuReady && useGpu
+                  ? `${nativeNeural.name} (${nst.adapterName || "WebGPU"})`
+                  : `${nativeNeural.name} (CPU)`;
+              }
             }
           }
         } catch {
@@ -2515,16 +2564,23 @@
           retrievedHits = cudaHits;
           ledgerText = cudaLedger || idx.formatFactLedger(Math.floor(memBudgetChars * 0.35), queryText);
         } else {
-          const qr = await idx.queryAsync(queryText, {
-            topK,
-            excludeMinTurn: firstHotTurnIdx,
-            expandNeighbors: expandN,
-            denseQueryVec,
-            useWebGPU: settings.emberWebGPU !== false,
-          });
+          const qr = previewOnly
+            ? idx.query(queryText, {
+                topK,
+                excludeMinTurn: firstHotTurnIdx,
+                expandNeighbors: expandN,
+                denseQueryVec: null,
+              })
+            : await idx.queryAsync(queryText, {
+                topK,
+                excludeMinTurn: firstHotTurnIdx,
+                expandNeighbors: expandN,
+                denseQueryVec,
+                useWebGPU: settings.emberWebGPU !== false,
+              });
           retrievedHits = qr.hits;
           queryMs = qr.queryMs;
-          if (qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Ember v5 Neural")) {
+          if (!previewOnly && qr.computeDevice && !backendUsed.includes("CUDA") && !backendUsed.includes("Neural") && !backendUsed.includes("Spark")) {
             backendUsed = `${backendUsed} · ${qr.computeDevice}`;
           }
           ledgerText = idx.formatFactLedger(Math.floor(memBudgetChars * 0.34), queryText);
@@ -2535,16 +2591,16 @@
         ledgerText = idx.formatFactLedger(Math.min(1200, Math.floor(memBudgetChars * 0.3)), queryText);
       }
 
-      // Assemble structured Ember v5 memory block inside systemInstruction
+      // Assemble structured Ember memory block inside systemInstruction
       const memSections = [];
       if (ledgerText) {
-        memSections.push(`[EMBER v5 CANONICAL WORLD-STATE LEDGER — Treat as authoritative canon]\n${ledgerText}`);
+        memSections.push(`[EMBER CANONICAL WORLD-STATE LEDGER — Treat as authoritative canon]\n${ledgerText}`);
       }
       if (originAnchors.length > 0) {
         const anchorBody = originAnchors
           .map((a) => `[Origin T${a.turnIndex + 1}] ${a.text}`)
           .join("\n---\n");
-        memSections.push(`[EMBER v5 ORIGIN ANCHORS]\n${anchorBody}`);
+        memSections.push(`[EMBER ORIGIN ANCHORS]\n${anchorBody}`);
       }
       if (retrievedHits.length > 0) {
         let remChars = Math.max(800, memBudgetChars - memSections.join("\n\n").length);
@@ -2558,13 +2614,13 @@
           remChars -= block.length;
         }
         if (hitBlocks.length > 0) {
-          memSections.push(`[EMBER v5 RETRIEVED SCENES — Relevant earlier context]\n${hitBlocks.join("\n\n")}`);
+          memSections.push(`[EMBER RETRIEVED SCENES — Relevant earlier context]\n${hitBlocks.join("\n\n")}`);
         }
       }
 
       const baseSys = (session.systemInstruction || "").trim();
       const emberBlock = memSections.length > 0
-        ? `${memSections.join("\n\n")}\n\n[End of Ember v5 Memory — Continue seamlessly from the active recent turns below.]`
+        ? `${memSections.join("\n\n")}\n\n[End of Ember Memory — Continue seamlessly from the active recent turns below.]`
         : "";
       const combinedSystemInstruction = baseSys && emberBlock
         ? `${baseSys}\n\n${emberBlock}`
