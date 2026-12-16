@@ -2234,6 +2234,18 @@ input[type="range"] {
   border: 1px solid rgba(138, 180, 248, 0.35);
 }
 
+.ember-kw-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(129, 201, 149, 0.15);
+  color: var(--accent-green, #81c995);
+  border: 1px solid rgba(129, 201, 149, 0.38);
+}
+
 .ember-encode-card {
   gap: 8px;
 }

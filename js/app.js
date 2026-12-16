@@ -1337,14 +1337,19 @@ for await (const chunk of response) {
       const info = getActiveNeuralInfo();
       const neural = info?.runtime;
       const idx = session ? EmberMemory.getIndex(session) : null;
-      const total = idx ? idx.pages.length : 0;
-      const done = idx ? (idx.neuralEncodedCount || 0) : 0;
+      const totalPages = idx ? idx.pages.length : 0;
+      const donePages = idx ? (idx.neuralEncodedCount || 0) : 0;
+      const totalKws = idx ? idx.kwList.length : 0;
+      const doneKws = idx ? (idx.kwNeuralEncodedCount || 0) : 0;
+      const total = totalPages + totalKws;
+      const done = donePages + doneKws;
       const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      const remaining = Math.max(0, total - done);
       const bg = EmberMemory.getBackgroundStatus(session);
       const manualActive = Boolean(emberManualIndexAbort);
       const isIndexing = manualActive || bg.running;
 
-      // 1) Update modal Neural Page Encoding strip
+      // 1) Update modal Neural Page + KW Encoding strip
       const cardEl = $("ember-encode-card");
       const summaryEl = $("ember-encode-summary");
       const stateEl = $("ember-encode-state");
@@ -1354,9 +1359,9 @@ for await (const chunk of response) {
         cardEl.hidden = !info;
       }
       if (info && summaryEl && stateEl && fillEl && btnEl) {
-        summaryEl.textContent = `${done.toLocaleString()} / ${total.toLocaleString()} pages (${pct}%)`;
+        summaryEl.textContent = `${donePages.toLocaleString()}/${totalPages.toLocaleString()} pages · ${doneKws.toLocaleString()}/${totalKws.toLocaleString()} KWs (${pct}%)`;
         fillEl.style.width = `${pct}%`;
-        if (total === 0) {
+        if (totalPages === 0) {
           stateEl.textContent = "Empty";
           stateEl.classList.remove("active");
           btnEl.textContent = "Index all";
@@ -1374,17 +1379,17 @@ for await (const chunk of response) {
         } else if (!neural?.loaded) {
           stateEl.textContent = neural?.loadingPromise ? "Loading model…" : "Model not loaded";
           stateEl.classList.remove("active");
-          btnEl.textContent = `Load & index (${total - done})`;
+          btnEl.textContent = `Load & index (${remaining})`;
           btnEl.disabled = Boolean(neural?.loadingPromise);
         } else if (bg.running) {
           stateEl.textContent = "Indexing in background…";
           stateEl.classList.add("active");
-          btnEl.textContent = `Index now (${total - done})`;
+          btnEl.textContent = `Index now (${remaining})`;
           btnEl.disabled = false;
         } else {
           stateEl.textContent = !emberModal.hidden ? "Paused while inspecting" : "Pending";
           stateEl.classList.remove("active");
-          btnEl.textContent = `Index remaining (${total - done})`;
+          btnEl.textContent = `Index remaining (${remaining})`;
           btnEl.disabled = false;
         }
       }
@@ -1394,9 +1399,12 @@ for await (const chunk of response) {
         const st = neural.getStatus();
         const devTag = st.gpuReady ? `WebGPU (${st.adapterName || "GPU"})` : "CPU";
         if (total > 0 && done < total) {
+          const phase = donePages < totalPages
+            ? `pages ${donePages}/${totalPages}`
+            : `KW cache ${doneKws}/${totalKws}`;
           emberNeuralStatus.textContent = isIndexing
-            ? `Encoding pages ${done}/${total} (${pct}%) · ${devTag}`
-            : `Encoded ${done}/${total} pages (${pct}%) · ${devTag}`;
+            ? `Encoding ${phase} (${pct}%) · ${devTag}`
+            : `Encoded ${phase} (${pct}%) · ${devTag}`;
           if (emberNeuralTrack && emberNeuralFill) {
             emberNeuralTrack.hidden = false;
             emberNeuralFill.style.width = `${pct}%`;
@@ -1406,8 +1414,8 @@ for await (const chunk of response) {
             emberLoadNeuralBtn.disabled = isIndexing;
           }
         } else {
-          emberNeuralStatus.textContent = total > 0
-            ? `${info.shortName} · ${total}/${total} indexed · ${devTag}`
+          emberNeuralStatus.textContent = totalPages > 0
+            ? `${info.shortName} · ${totalPages} pages + ${totalKws} KWs · ${devTag}`
             : `${info.shortName} Ready · ${devTag}`;
           if (emberNeuralTrack) emberNeuralTrack.hidden = true;
           if (emberLoadNeuralBtn) {
@@ -1449,7 +1457,7 @@ for await (const chunk of response) {
       for (let i = 0; i < idx.pages.length; i++) {
         if (!idx.pages[i].denseQ) missingIds.push(i);
       }
-      if (missingIds.length === 0) {
+      if (missingIds.length === 0 && idx.kwNeuralEncodedCount >= idx.kwList.length) {
         updateEmberEncodingProgressUI();
         return;
       }
@@ -1459,14 +1467,26 @@ for await (const chunk of response) {
       updateEmberEncodingProgressUI();
       try {
         const useGpu = store.settings.emberWebGPU !== false;
-        await idx.encodeNeuralPages(
-          missingIds,
-          useGpu,
-          controller.signal,
-          () => updateEmberEncodingProgressUI(),
-          null,
-          neural
-        );
+        if (missingIds.length > 0) {
+          await idx.encodeNeuralPages(
+            missingIds,
+            useGpu,
+            controller.signal,
+            () => updateEmberEncodingProgressUI(),
+            null,
+            neural
+          );
+        }
+        if (!controller.signal.aborted && idx.kwNeuralEncodedCount < idx.kwList.length) {
+          await idx.encodeNeuralKeywords(
+            0,
+            useGpu,
+            controller.signal,
+            () => updateEmberEncodingProgressUI(),
+            null,
+            neural
+          );
+        }
       } finally {
         if (emberManualIndexAbort === controller) {
           emberManualIndexAbort = null;
@@ -1607,13 +1627,16 @@ for await (const chunk of response) {
           const hopBadge = h.hop === 2 && h.viaTurn >= 0
             ? `<span class="ember-hop-pill">${h.linkKind === "EntityHyperlink" ? "2-hop Entity" : "2-hop Concept"} via T${h.viaTurn + 1}</span>`
             : "";
+          const kwBadge = h.matchedKw
+            ? `<span class="ember-kw-pill">KW: ${Markdown.escapeHtml(h.matchedKw)}</span>`
+            : "";
           return `
             <article class="ember-hit-card">
               <div class="ember-hit-head">
                 <div class="ember-hit-title">
                   <strong>#${i + 1} · Turn ${h.turnIndex + 1} (${Markdown.escapeHtml(h.role)})</strong>
                   <span class="ember-score-pill">score ${Number(h.score || 0).toFixed(2)}</span>
-                  ${hopBadge}
+                  ${kwBadge}${hopBadge}
                   <span class="ember-score-sub">sem ${Number(h.semCos || 0).toFixed(2)} · lex ${Number(h.lexNorm || 0).toFixed(2)} · dens ${Number(h.density || 0).toFixed(2)}</span>
                 </div>
                 <button type="button" class="turn-action-btn" data-jump-turn="${h.turnIndex}">Jump to turn</button>

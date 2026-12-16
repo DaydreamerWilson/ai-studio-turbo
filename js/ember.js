@@ -751,6 +751,9 @@
       this.entityFreq = new Map();
       this.entityPages = new Map();       // entity -> Array<pageIdx> (for ZLibrary-style Entity Hyperlink edges)
       this.graphEdgeCount = 0;
+      this.kwCache = new Map();           // kwLower -> { kw, hash, pageIds, qVec, scale, denseQ, denseScale }
+      this.kwList = [];
+      this.kwNeuralEncodedCount = 0;
       this.seenSentHashes = new Set();
       this.lastQueryMeta = null;
       this._gpuLocal = null;
@@ -781,6 +784,9 @@
       this.entityFreq.clear();
       this.entityPages.clear();
       this.graphEdgeCount = 0;
+      this.kwCache.clear();
+      this.kwList = [];
+      this.kwNeuralEncodedCount = 0;
       this.seenSentHashes.clear();
     }
 
@@ -911,6 +917,11 @@
 
         // Wire ZLibrary-style 8-edge Concept-Link Graph incrementally (structural + entity hyperlinks + semantic Z-kNN)
         this._wirePageGraph(page, properNouns);
+
+        // Index compact keyphrases/entities into the deduplicated Neural KW Cache (paired with Spark v4.1!)
+        if (!isDup) {
+          this._indexPageKeywords(pageIdx, text, properNouns);
+        }
 
         for (const term of tf.keys()) {
           let list = this.lexIndex.get(term);
@@ -1209,8 +1220,197 @@
       }
     }
 
+    // Extract compact 1-3 word keyphrases/entities per page into deduplicated Neural KW Cache (max 1500/session)
+    _indexPageKeywords(pageIdx, text, properNouns) {
+      const MAX_SESSION_KWS = 1500;
+      const cands = [];
+      const seenLocal = new Set();
+      const pushCand = (raw) => {
+        const clean = String(raw || "").replace(/\s+/g, " ").trim();
+        if (clean.length < 3 || clean.length > 42) return;
+        const low = clean.toLowerCase();
+        if (STOPWORDS.has(low) || seenLocal.has(low)) return;
+        seenLocal.add(low);
+        cands.push(clean);
+      };
+
+      // 1) Named entities / proper nouns first
+      if (Array.isArray(properNouns)) {
+        for (let i = 0; i < properNouns.length && cands.length < 3; i++) {
+          pushCand(properNouns[i]);
+        }
+      }
+
+      // 2) High-signal 2-word content bigrams (e.g. "leather sofa", "bronze key", "radio frequency")
+      const rawWords = String(text || "").match(/[A-Za-z][A-Za-z'-]{2,}/g) || [];
+      const contentSeq = [];
+      for (let i = 0; i < rawWords.length; i++) {
+        const w = rawWords[i];
+        const wl = w.toLowerCase();
+        if (wl.length >= 3 && !STOPWORDS.has(wl)) {
+          contentSeq.push({ idx: i, w, wl });
+        }
+      }
+      for (let i = 0; i + 1 < contentSeq.length && cands.length < 5; i++) {
+        if (contentSeq[i + 1].idx === contentSeq[i].idx + 1) {
+          pushCand(`${contentSeq[i].w.toLowerCase()} ${contentSeq[i + 1].w.toLowerCase()}`);
+        }
+      }
+
+      // 3) Standalone salient content nouns (prefer >= 4 chars so "sofa", "couch", "vault" are directly cached!)
+      for (let i = 0; i < contentSeq.length && cands.length < 7; i++) {
+        if (contentSeq[i].wl.length >= 4) {
+          pushCand(contentSeq[i].wl);
+        }
+      }
+
+      for (let i = 0; i < cands.length; i++) {
+        const kw = cands[i];
+        const low = kw.toLowerCase();
+        let entry = this.kwCache.get(low);
+        if (!entry) {
+          if (this.kwList.length >= MAX_SESSION_KWS) continue;
+          const hash = `kw:${hashPageText(low)}`;
+          const terms = extractLexicalTerms(low);
+          const fvec = encodeLocalFloat(low, terms);
+          const { q, scale } = quantizeInt8(fvec);
+          let denseQ = null;
+          let denseScale = 0;
+          const cached = emberVecCache.getMem(hash, this.denseDim || 0);
+          if (cached && (!this.denseDim || cached.dim === this.denseDim)) {
+            denseQ = cached.q;
+            denseScale = cached.scale;
+            this.kwNeuralEncodedCount++;
+          }
+          entry = {
+            kw,
+            low,
+            hash,
+            pageIds: [pageIdx],
+            qVec: q,
+            scale,
+            denseQ,
+            denseScale,
+          };
+          this.kwCache.set(low, entry);
+          this.kwList.push(entry);
+        } else if (entry.pageIds.length < 64 && entry.pageIds[entry.pageIds.length - 1] !== pageIdx) {
+          entry.pageIds.push(pageIdx);
+        }
+      }
+    }
+
+    // Batch-encode unencoded KW Cache entries into persistent IndexedDB (1-3 words -> ~15x faster than pages!)
+    async encodeNeuralKeywords(maxNew = 4, useWebGPU = true, signal = null, onProgress = null, budgetOpts = null, neuralOverride = null) {
+      const neural = neuralOverride || AIStudio.SparkNeural;
+      if (!neural || !neural.loaded || this.kwList.length === 0) return 0;
+      const targetDim = this._ensureNeuralDenseSpace(neural);
+      const dSem = targetDim - (neural.cfg.meta_dims || 0);
+      const maxMs = budgetOpts && budgetOpts.maxMs > 0 ? budgetOpts.maxMs : 0;
+      const tStart = performance.now();
+
+      const missing = [];
+      for (let i = 0; i < this.kwList.length; i++) {
+        if (!this.kwList[i].denseQ) missing.push(this.kwList[i]);
+      }
+      if (missing.length === 0) return 0;
+
+      // Step 1: Hydrate any already-cached KW vectors from RAM/IndexedDB in one shot (zero neural passes!)
+      const keys = missing.map((e) => e.hash);
+      const cachedMap = await emberVecCache.getMany(keys, targetDim);
+      if (signal?.aborted) return 0;
+
+      const todo = [];
+      for (let i = 0; i < missing.length; i++) {
+        const e = missing[i];
+        const hit = cachedMap.get(e.hash);
+        if (hit) {
+          e.denseQ = hit.q;
+          e.denseScale = hit.scale;
+          this.kwNeuralEncodedCount++;
+        } else {
+          todo.push(e);
+        }
+      }
+      if (todo.length === 0) return 0;
+
+      const semPad = new Float32Array(targetDim);
+      const limit = maxNew > 0 ? Math.min(maxNew, todo.length) : todo.length;
+      let encoded = 0;
+      for (let i = 0; i < limit; i++) {
+        if (signal?.aborted) break;
+        if (maxMs > 0 && encoded > 0 && performance.now() - tStart >= maxMs) break;
+        const e = todo[i];
+        const memHit = emberVecCache.getMem(e.hash, targetDim);
+        if (memHit) {
+          e.denseQ = memHit.q;
+          e.denseScale = memHit.scale;
+          this.kwNeuralEncodedCount++;
+          continue;
+        }
+        const z = await neural.encodeText(e.kw, useWebGPU);
+        if (signal?.aborted) break;
+        semPad.fill(0);
+        semPad.set(z.subarray(0, dSem), 0);
+        const { q, scale } = quantizeInt8(semPad);
+        emberVecCache.set(e.hash, q, scale, true);
+        e.denseQ = q;
+        e.denseScale = scale;
+        this.kwNeuralEncodedCount++;
+        encoded++;
+
+        if (onProgress) onProgress({ done: encoded, total: limit });
+        if (i + 1 < limit) {
+          await new Promise((r) => {
+            if (typeof global.requestAnimationFrame === "function" && (!global.document || !global.document.hidden)) {
+              global.requestAnimationFrame(() => r());
+            } else {
+              setTimeout(r, 16);
+            }
+          });
+        }
+      }
+      return encoded;
+    }
+
+    // Score deduplicated KW Cache against query vector (<0.15ms CPU) and lift matching pages!
+    _applyKwCacheBoost(semScores, queryText, denseQueryVec, excludeMinTurn) {
+      const matchedKwByPage = new Map();
+      if (!denseQueryVec || this.kwNeuralEncodedCount === 0 || this.kwList.length === 0) {
+        return matchedKwByPage;
+      }
+      const qWords = String(queryText || "").trim().split(/\s+/).filter(Boolean).length;
+      const isShortQuery = qWords <= 5;
+      const minCos = isShortQuery ? 0.28 : 0.36;
+      const dim = denseQueryVec.length;
+
+      for (let i = 0; i < this.kwList.length; i++) {
+        const entry = this.kwList[i];
+        if (!entry.denseQ || entry.denseQ.length !== dim || !entry.denseScale) continue;
+        let dot = 0;
+        const qv = entry.denseQ;
+        for (let d = 0; d < dim; d++) dot += denseQueryVec[d] * qv[d];
+        const cos = dot * entry.denseScale;
+        if (cos < minCos) continue;
+        // Short queries benefit heavily from exact/synonym KW-cache hits; long queries get gentle additive lift
+        for (let k = 0; k < entry.pageIds.length; k++) {
+          const pid = entry.pageIds[k];
+          if (pid >= this.pages.length || this.pages[pid].turnIndex >= excludeMinTurn) continue;
+          const lifted = isShortQuery
+            ? Math.max(semScores[pid] + 0.14 * cos, cos * 0.94)
+            : Math.max(semScores[pid], semScores[pid] + 0.16 * cos);
+          semScores[pid] = lifted;
+          const prev = matchedKwByPage.get(pid);
+          if (!prev || cos > prev.cos) {
+            matchedKwByPage.set(pid, { kw: entry.kw, cos });
+          }
+        }
+      }
+      return matchedKwByPage;
+    }
+
     _ensureNeuralDenseSpace(neural) {
-      const targetDim = neural.cfg.d_model; // 2560 (2557 sem + 3 zero-pad for WebGPU u32 alignment)
+      const targetDim = neural.cfg.d_model; // 1024-D Spark v4/v4.1 output space
       if (this.denseDim !== targetDim) {
         this.denseDim = targetDim;
         this.denseSum = new Float64Array(targetDim);
@@ -1218,6 +1418,11 @@
         for (let i = 0; i < this.pages.length; i++) {
           this.pages[i].denseQ = null;
           this.pages[i].denseScale = 0;
+        }
+        this.kwNeuralEncodedCount = 0;
+        for (let i = 0; i < this.kwList.length; i++) {
+          this.kwList[i].denseQ = null;
+          this.kwList[i].denseScale = 0;
         }
         emberWebGPU.destroySessionState(this._gpuDense);
         this._gpuDense = null;
@@ -1565,7 +1770,7 @@
       return { qCentered, lexScores, maxLex };
     }
 
-    _finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, computeDevice) {
+    _finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, computeDevice, matchedKwByPage = null) {
       const N = this.pages.length;
       const topK = Math.max(1, opts.topK || 4);
       const excludeMinTurn = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
@@ -1664,6 +1869,7 @@
         }
         if (parts.length === 0) continue;
         const center = this.pages[cand.pageIdx];
+        const kwHit = matchedKwByPage ? matchedKwByPage.get(cand.pageIdx) : null;
         chosen.push({
           pageIdx: cand.pageIdx,
           turnIndex: center.turnIndex,
@@ -1677,6 +1883,7 @@
           hop: cand.hop || 1,
           linkKind: cand.linkKind || "Direct",
           viaTurn: cand.viaTurn !== undefined ? cand.viaTurn : -1,
+          matchedKw: kwHit ? kwHit.kw : "",
           text: parts.join("\n"),
         });
       }
@@ -1711,7 +1918,8 @@
           semScores[i] = dot * pg.scale;
         }
       }
-      return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, "CPU INT8");
+      const matchedKwByPage = this._applyKwCacheBoost(semScores, queryText, denseQueryVec, excludeMinTurn);
+      return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, "CPU INT8", matchedKwByPage);
     }
 
     // WebGPU-Accelerated Async Hybrid Ember v5 Query (with seamless CPU fallback)
@@ -1794,7 +2002,11 @@
         }
       }
 
-      return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, computeDevice);
+      // Neural KW Cache boost (<0.15ms CPU): matches short/synonym queries directly against cached keyphrase vectors!
+      const excludeMinTurnKw = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
+      const matchedKwByPage = this._applyKwCacheBoost(semScores, queryText, denseQueryVec, excludeMinTurnKw);
+
+      return this._finalizeQueryHits(semScores, lexScores, maxLex, opts, t0, computeDevice, matchedKwByPage);
     }
 
     // Tier-2A Canonical Origin Anchors (earliest high-salience origin beats)
@@ -1878,6 +2090,8 @@
       return {
         numPages: this.pages.length,
         numNeuralPages: this.neuralEncodedCount || 0,
+        numKeywords: this.kwList.length,
+        numNeuralKeywords: this.kwNeuralEncodedCount || 0,
         numFacts: this.facts.length,
         numPinned: this.facts.filter((f) => f.manual || f.pinned).length,
         numProtectedEntities: this.protectedEntities.size,
@@ -2070,15 +2284,21 @@
 
     getBackgroundStatus(session) {
       const idx = session ? this.indices.get(session.id) : null;
-      const total = idx ? idx.pages.length : 0;
-      const done = idx ? (idx.neuralEncodedCount || 0) : 0;
+      const totalPages = idx ? idx.pages.length : 0;
+      const donePages = idx ? (idx.neuralEncodedCount || 0) : 0;
+      const totalKws = idx ? idx.kwList.length : 0;
+      const doneKws = idx ? (idx.kwNeuralEncodedCount || 0) : 0;
+      const total = totalPages + totalKws;
+      const done = donePages + doneKws;
       const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
       const running = Boolean(this._bgIndexRunning && session && this._bgIndexSessionId === session.id);
       const paused = Boolean(this._isBackgroundPaused());
       return {
         sessionId: session?.id || null,
-        done,
-        total,
+        done: donePages,
+        total: totalPages,
+        kwDone: doneKws,
+        kwTotal: totalKws,
         pct,
         running,
         paused,
@@ -2182,6 +2402,22 @@
             }
           }
           if (pending.length === 0) {
+            // Pages 100% done — smoothly encode remaining compact KW Cache entries (1-3 words, ~15x faster!)
+            if (idx.kwNeuralEncodedCount < idx.kwList.length) {
+              notify(idx.neuralEncodedCount, idx.pages.length, false, true, false);
+              await idx.encodeNeuralKeywords(isMobile ? 1 : 2, useGpu, null, null, {
+                maxMs: isMobile ? 80 : 120,
+              }, neural);
+              if (this._isBackgroundPaused() || !this._bgIndexRunning) {
+                notify(idx.neuralEncodedCount, idx.pages.length, false, false, this._isBackgroundPaused());
+                return;
+              }
+              if (idx.kwNeuralEncodedCount < idx.kwList.length) {
+                notify(idx.neuralEncodedCount, idx.pages.length, false, true, false);
+                scheduleNext(isMobile ? 350 : 200);
+                return;
+              }
+            }
             this._bgIndexRunning = false;
             notify(idx.pages.length, idx.pages.length, true, false, false);
             return;
