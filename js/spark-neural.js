@@ -601,9 +601,9 @@
       let scale = inverseSqrt(f32(mha_p.dh));
       var q_val : f32 = 0.0;
       if (valid_d) { q_val = mha_q[i * D + h * mha_p.dh + d]; }
-      let meta = mha_meta[i];
-      let j_start = meta.x;
-      let j_lim = select(meta.y, i + 1u, mha_p.causal != 0u);
+      let seg = mha_meta[i];
+      let j_start = seg.x;
+      let j_lim = select(seg.y, i + 1u, mha_p.causal != 0u);
 
       var m_cur : f32 = -1e30;
       var l_cur : f32 = 0.0;
@@ -792,10 +792,10 @@
 
           if (onProgress) onProgress({ stage: "Compiling Spark WebGPU shaders…", pct: 93 });
           await new Promise((r) => setTimeout(r, 0));
+          this.lastError = null;
           await this._initWebGPU();
 
           this.loaded = true;
-          this.lastError = null;
           if (onProgress) {
             onProgress({
               stage: this.gpuReady
