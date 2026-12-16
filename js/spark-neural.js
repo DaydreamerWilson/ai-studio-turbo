@@ -372,6 +372,20 @@
       let g = sw_gate[i];
       sw_out[i] = (g / (1.0 + exp(-g))) * sw_up[i];
     }
+
+    // ---- 6. Add ctx_emb [D] to first C rows of cur [L, D] in-place ----
+    struct CtxParams { C: u32, D: u32, _p0: u32, _p1: u32 };
+    @group(0) @binding(0) var<uniform> ctx_p : CtxParams;
+    @group(0) @binding(1) var<storage, read> ctx_emb : array<f32>;
+    @group(0) @binding(2) var<storage, read_write> ctx_x : array<f32>;
+
+    @compute @workgroup_size(64)
+    fn k_add_ctx_emb(@builtin(global_invocation_id) gid : vec3<u32>) {
+      let idx = gid.x;
+      if (idx >= ctx_p.C * ctx_p.D) { return; }
+      let d = idx % ctx_p.D;
+      ctx_x[idx] = ctx_x[idx] + ctx_emb[d];
+    }
   `;
 
   function parsePackedBin(buf, expectedMagic) {
@@ -613,14 +627,15 @@
             ? device.createComputePipelineAsync({ layout: "auto", compute: { module: mod, entryPoint } })
             : Promise.resolve(device.createComputePipeline({ layout: "auto", compute: { module: mod, entryPoint } }));
 
-        const [rmsnorm, dense, rope, mha, swiglu] = await Promise.all([
+        const [rmsnorm, dense, rope, mha, swiglu, addCtx] = await Promise.all([
           mkPipe("k_rmsnorm"),
           mkPipe("k_dense_int8"),
           mkPipe("k_rope"),
           mkPipe("k_mha"),
           mkPipe("k_swiglu"),
+          mkPipe("k_add_ctx_emb"),
         ]);
-        this.pipelines = { rmsnorm, dense, rope, mha, swiglu };
+        this.pipelines = { rmsnorm, dense, rope, mha, swiglu, addCtx };
 
         const U = global.GPUBufferUsage;
         const uploadBuf = (typedArr) => {
@@ -630,14 +645,13 @@
           return b;
         };
 
-        // Upload Ember encoder weights (keep tok_emb, w_sem, b_sem, w_meta, b_meta, pool_w on CPU for instant pooling!)
+        // Upload Ember encoder weights (including w_sem + b_sem so clause projection runs 100% on GPU!)
         const W = {};
+        let upCnt = 0;
         for (const [name, arr] of Object.entries(this.etensors)) {
           if (
             name === "bpe.merges" ||
             name.startsWith("tok_emb") ||
-            name.startsWith("w_sem") ||
-            name === "b_sem" ||
             name === "w_meta" ||
             name === "b_meta" ||
             name === "pool_w"
@@ -645,13 +659,15 @@
             continue;
           }
           W["e." + name] = uploadBuf(arr);
+          if ((++upCnt & 15) === 0) await new Promise((r) => setTimeout(r, 0));
         }
-        // Upload Spark weights (keep ctx_emb, pool_w, w_out, b_out on CPU — final 1-row matmul is <0.1ms!)
+        // Upload Spark weights (including ctx_emb so w_in + ctx_emb runs 100% on GPU even when C > 0!)
         for (const [name, arr] of Object.entries(this.stensors)) {
-          if (name === "ctx_emb" || name === "pool_w" || name.startsWith("w_out") || name === "b_out") {
+          if (name === "pool_w" || name.startsWith("w_out") || name === "b_out") {
             continue;
           }
           W["s." + name] = uploadBuf(arr);
+          if ((++upCnt & 15) === 0) await new Promise((r) => setTimeout(r, 0));
         }
         W._dummy = device.createBuffer({ size: 16, usage: U.STORAGE | U.COPY_DST });
         this.gpuW = W;
@@ -690,8 +706,8 @@
         const mkU = (bytes) => device.createBuffer({ size: bytes, usage: U.UNIFORM | U.COPY_DST });
         const un = {
           eRms: mkU(16), eDD: mkU(16), eDDres: mkU(16), eDF: mkU(16), eFDres: mkU(16),
-          eRope: mkU(16), eMha: mkU(16), eSwi: mkU(16), eCut: mkU(16),
-          sIn: mkU(16), sRms: mkU(16), sDD: mkU(16), sDDres: mkU(16), sDF: mkU(16), sFDres: mkU(16),
+          eRope: mkU(16), eMha: mkU(16), eSwi: mkU(16), eCut: mkU(16), eSem: mkU(16),
+          sIn: mkU(16), sCtx: mkU(16), sRms: mkU(16), sDD: mkU(16), sDDres: mkU(16), sDF: mkU(16), sFDres: mkU(16),
           sRope: mkU(16), sMha: mkU(16), sSwi: mkU(16),
         };
         this.gpuU = un;
@@ -782,6 +798,15 @@
           });
         }
 
+        const bgAddCtx = device.createBindGroup({
+          layout: P.addCtx.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: un.sCtx } },
+            { binding: 1, resource: { buffer: W["s.ctx_emb"] } },
+            { binding: 2, resource: { buffer: act.cur } },
+          ],
+        });
+
         this.gpuBG = {
           eLayers,
           eRopeQ: bgRope(un.eRope, act.q),
@@ -790,7 +815,9 @@
           eSwi: bgSwi(un.eSwi),
           eFinalNorm: bgRms(un.eRms, act.cur, W["e.enc_norm"], act.norm),
           eCut: bgDense(un.eCut, act.norm, "e.w_cut", null, null, act.cutOut),
+          eSem: bgDense(un.eSem, act.cur, "e.w_sem", W["e.b_sem"], null, act.norm),
           sIn: bgDense(un.sIn, act.yIn, "s.w_in", W["s.b_in"], null, act.cur),
+          sCtx: bgAddCtx,
           sLayers,
           sRopeQ: bgRope(un.sRope, act.q),
           sRopeK: bgRope(un.sRope, act.k),
@@ -1017,7 +1044,136 @@
         act.readNorm.unmap();
         act.readCut.unmap();
       }
-      return this._emberPoolAndSegment(hNorm, rawU, S);
+      return await this._emberPoolAndSegmentGPU(hNorm, rawU, S);
+    }
+
+    async _emberPoolAndSegmentGPU(hNormed, rawU, S) {
+      const ec = this.ecfg;
+      const D = ec.d_model;
+      const Dcut = ec.cut_dim;
+      const M = ec.meta_dims;
+      const Dsem = D - M;
+      const poolW = this.etensors["pool_w"];
+      const wMeta = this.etensors["w_meta"];
+      const bMeta = this.etensors["b_meta"];
+      const invSqrtD = 1.0 / Math.sqrt(D);
+
+      const u = new Float32Array(S * Dcut);
+      for (let t = 0; t < S; t++) {
+        let ss = 0;
+        const base = t * Dcut;
+        for (let c = 0; c < Dcut; c++) ss += rawU[base + c] * rawU[base + c];
+        const inv = 1.0 / Math.sqrt(ss + 1e-12);
+        for (let c = 0; c < Dcut; c++) u[base + c] = rawU[base + c] * inv;
+      }
+      const pCut = new Float32Array(S);
+      pCut[S - 1] = 1.0;
+      for (let t = 0; t + 1 < S; t++) {
+        let dot = 0;
+        const a = t * Dcut;
+        const b = (t + 1) * Dcut;
+        for (let c = 0; c < Dcut; c++) dot += u[a + c] * u[b + c];
+        pCut[t] = 0.5 * (1.0 - dot);
+      }
+
+      // Collect span ranges: slot 0 = whole passage, slots 1..K-1 = dynamic clauses (cap at 15 for Spark!)
+      const spans = [[0, S - 1, true]];
+      let curS = 0;
+      for (let t = 0; t < S; t++) {
+        const slen = t - curS + 1;
+        const isLast = t + 1 === S;
+        const doCut =
+          isLast ||
+          slen >= ec.max_span_len ||
+          (slen >= ec.min_span_len && pCut[t] >= 0.5);
+        if (doCut) {
+          spans.push([curS, t, false]);
+          curS = t + 1;
+        }
+      }
+
+      const K = spans.length;
+      const pooledAll = new Float32Array(K * D);
+      for (let k = 0; k < K; k++) {
+        const [s0, e0, isWhole] = spans[k];
+        const slen = e0 - s0 + 1;
+        const sc = new Float32Array(slen);
+        let maxS = -1e30;
+        for (let j = 0; j < slen; j++) {
+          const pos = s0 + j;
+          let v = 0;
+          const base = pos * D;
+          for (let d = 0; d < D; d++) v += poolW[d] * hNormed[base + d];
+          v *= invSqrtD;
+          if (pos + 1 < S) {
+            if (isWhole) v -= pCut[pos];
+            else v += pos === e0 ? pCut[pos] : -pCut[pos];
+          }
+          sc[j] = v;
+          if (v > maxS) maxS = v;
+        }
+        let sumE = 0;
+        for (let j = 0; j < slen; j++) {
+          sc[j] = Math.exp(sc[j] - maxS);
+          sumE += sc[j];
+        }
+        const invE = 1.0 / (sumE + 1e-12);
+        const dstBase = k * D;
+        for (let j = 0; j < slen; j++) {
+          const a = sc[j] * invE;
+          const base = (s0 + j) * D;
+          for (let d = 0; d < D; d++) pooledAll[dstBase + d] += a * hNormed[base + d];
+        }
+      }
+
+      // Run ALL K x [1024 -> 1021] w_sem projections in ONE WebGPU dispatch (<0.2ms, zero main-thread stutter!)
+      const dev = this.device;
+      const act = this.gpuSc;
+      this._writeUniformU32F32(this.gpuU.eSem, [K, D, Dsem, 1]);
+      dev.queue.writeBuffer(act.cur, 0, pooledAll.buffer, pooledAll.byteOffset, pooledAll.byteLength);
+      const enc = dev.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(this.pipelines.dense);
+      pass.setBindGroup(0, this.gpuBG.eSem);
+      pass.dispatchWorkgroups(Math.ceil((K * Dsem) / 64));
+      pass.end();
+      const semBytes = K * Dsem * 4;
+      enc.copyBufferToBuffer(act.norm, 0, act.readNorm, 0, semBytes);
+      dev.queue.submit([enc.finish()]);
+
+      await act.readNorm.mapAsync(global.GPUMapMode.READ, 0, semBytes);
+      const rawSem = new Float32Array(K * Dsem);
+      try {
+        rawSem.set(new Float32Array(act.readNorm.getMappedRange(0, semBytes)));
+      } finally {
+        act.readNorm.unmap();
+      }
+
+      const makeZ = (k) => {
+        const z = new Float32Array(D);
+        const sb = k * Dsem;
+        let ss = 0;
+        for (let o = 0; o < Dsem; o++) {
+          const val = rawSem[sb + o];
+          z[o] = val;
+          ss += val * val;
+        }
+        const invN = 1.0 / Math.sqrt(ss + 1e-12);
+        for (let o = 0; o < Dsem; o++) z[o] *= invN;
+        const pb = k * D;
+        for (let m = 0; m < M; m++) {
+          let acc = bMeta[m];
+          const wb = m * D;
+          for (let d = 0; d < D; d++) acc += pooledAll[pb + d] * wMeta[wb + d];
+          z[Dsem + m] = 1.0 / (1.0 + Math.exp(-acc));
+        }
+        return z;
+      };
+
+      const zFull = makeZ(0);
+      const clauses = new Array(K - 1);
+      for (let k = 1; k < K; k++) clauses[k - 1] = makeZ(k);
+      return { zFull, clauses };
     }
 
     _finalizeSparkFromNormed(hNorm, zList, C, L) {
@@ -1122,17 +1278,10 @@
         this._lastSparkL = L;
       }
 
+      // Run w_in + optional ctx_emb 100% on GPU inside the SAME compute pass (zero CPU matmul!)
+      dev.queue.writeBuffer(act.yIn, 0, yIn.buffer, yIn.byteOffset, yIn.byteLength);
       if (C > 0) {
-        // Compute x0 on CPU (L <= 24 -> <0.3ms!) so ctx_emb is fused cleanly with zero extra shader!
-        const x0 = this._denseInt8CPU(yIn, this.stensors["w_in.q"], this.stensors["w_in.s"], this.stensors["b_in"], L, Z, D);
-        const ctxEmb = this.stensors["ctx_emb"];
-        for (let t = 0; t < C; t++) {
-          const base = t * D;
-          for (let d = 0; d < D; d++) x0[base + d] += ctxEmb[d];
-        }
-        dev.queue.writeBuffer(act.cur, 0, x0.buffer, x0.byteOffset, x0.byteLength);
-      } else {
-        dev.queue.writeBuffer(act.yIn, 0, yIn.buffer, yIn.byteOffset, yIn.byteLength);
+        this._writeUniformU32F32(un.sCtx, [C, D, 0, 0]);
       }
 
       const enc = dev.createCommandEncoder();
@@ -1140,8 +1289,11 @@
       const gDD = Math.ceil((L * D) / 64);
       const gDF = Math.ceil((L * F) / 64);
       const gRope = Math.ceil((L * H * (dh >>> 1)) / 64);
-      if (C === 0) {
-        pass.setPipeline(P.dense); pass.setBindGroup(0, BG.sIn); pass.dispatchWorkgroups(gDD);
+      pass.setPipeline(P.dense); pass.setBindGroup(0, BG.sIn); pass.dispatchWorkgroups(gDD);
+      if (C > 0) {
+        pass.setPipeline(P.addCtx);
+        pass.setBindGroup(0, BG.sCtx);
+        pass.dispatchWorkgroups(Math.ceil((C * D) / 64));
       }
       for (let l = 0; l < sc.num_layers; l++) {
         const lb = BG.sLayers[l];
@@ -1292,6 +1444,86 @@
       return cur;
     }
 
+    async _runDenseBlocksCPUAsync(cur, tensors, prefixFmt, numLayers, S, D, H, F, causal, theta, eps) {
+      const dh = D / H;
+      for (let l = 0; l < numLayers; l++) {
+        const p = prefixFmt(l);
+        const n1 = this._rmsnormCPU(cur, tensors[p + "norm1"], S, D, eps);
+        const q = this._denseInt8CPU(n1, tensors[p + "wq.q"], tensors[p + "wq.s"], null, S, D, D);
+        const k = this._denseInt8CPU(n1, tensors[p + "wk.q"], tensors[p + "wk.s"], null, S, D, D);
+        const v = this._denseInt8CPU(n1, tensors[p + "wv.q"], tensors[p + "wv.s"], null, S, D, D);
+        this._ropeCPU(q, S, H, dh, theta);
+        this._ropeCPU(k, S, H, dh, theta);
+        const ctx = this._mhaCPU(q, k, v, S, H, dh, causal);
+        const attnOut = this._denseInt8CPU(ctx, tensors[p + "wo.q"], tensors[p + "wo.s"], null, S, D, D);
+        const xMid = new Float32Array(S * D);
+        for (let i = 0; i < S * D; i++) xMid[i] = cur[i] + attnOut[i];
+
+        await new Promise((r) => setTimeout(r, 0));
+
+        const n2 = this._rmsnormCPU(xMid, tensors[p + "norm2"], S, D, eps);
+        const gate = this._denseInt8CPU(n2, tensors[p + "w_gate.q"], tensors[p + "w_gate.s"], null, S, D, F);
+        const up = this._denseInt8CPU(n2, tensors[p + "w_up.q"], tensors[p + "w_up.s"], null, S, D, F);
+        const sw = new Float32Array(S * F);
+        for (let i = 0; i < S * F; i++) sw[i] = (gate[i] / (1.0 + Math.exp(-gate[i]))) * up[i];
+        const ffnOut = this._denseInt8CPU(sw, tensors[p + "w_down.q"], tensors[p + "w_down.s"], null, S, F, D);
+        const nxt = new Float32Array(S * D);
+        for (let i = 0; i < S * D; i++) nxt[i] = xMid[i] + ffnOut[i];
+        cur = nxt;
+
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      return cur;
+    }
+
+    async _emberEncodeTokensCPUAsync(tokens) {
+      const ec = this.ecfg;
+      const S = tokens.length;
+      const D = ec.d_model;
+      let cur = this._lookupEmbeddings(tokens);
+      cur = await this._runDenseBlocksCPUAsync(
+        cur, this.etensors, (l) => `enc.${l}.`, ec.enc_layers,
+        S, D, ec.num_heads, ec.ffn_dim, true, ec.rope_theta, ec.rms_eps
+      );
+      const hNorm = this._rmsnormCPU(cur, this.etensors["enc_norm"], S, D, ec.rms_eps);
+      const rawU = this._denseInt8CPU(hNorm, this.etensors["w_cut.q"], this.etensors["w_cut.s"], null, S, D, ec.cut_dim);
+      return this._emberPoolAndSegment(hNorm, rawU, S);
+    }
+
+    async _sparkEncodeClausesCPUAsync(zList, ctxLen) {
+      const sc = this.scfg;
+      const Z = sc.z_in_dim;
+      const M = sc.meta_dims;
+      const Zsem = Z - M;
+      const D = sc.d_model;
+      const L = Math.max(1, Math.min(zList.length, sc.max_clauses));
+      const C = Math.min(ctxLen, L > 1 ? L - 1 : 0);
+
+      const yIn = new Float32Array(L * Z);
+      const semScale = Math.sqrt(Zsem);
+      for (let t = 0; t < L; t++) {
+        const zt = zList[t];
+        const dst = t * Z;
+        for (let d = 0; d < Zsem; d++) yIn[dst + d] = zt[d] * semScale;
+        for (let m = 0; m < M; m++) yIn[dst + Zsem + m] = (zt[Zsem + m] - 0.5) * 2.0;
+      }
+      let cur = this._denseInt8CPU(yIn, this.stensors["w_in.q"], this.stensors["w_in.s"], this.stensors["b_in"], L, Z, D);
+      if (C > 0) {
+        const ctxEmb = this.stensors["ctx_emb"];
+        for (let t = 0; t < C; t++) {
+          const base = t * D;
+          for (let d = 0; d < D; d++) cur[base + d] += ctxEmb[d];
+        }
+      }
+      await new Promise((r) => setTimeout(r, 0));
+      cur = await this._runDenseBlocksCPUAsync(
+        cur, this.stensors, (l) => `blk.${l}.`, sc.num_layers,
+        L, D, sc.num_heads, sc.ffn_dim, false, sc.rope_theta, sc.rms_eps
+      );
+      const hNorm = this._rmsnormCPU(cur, this.stensors["final_norm"], L, D, sc.rms_eps);
+      return this._finalizeSparkFromNormed(hNorm, zList, C, L);
+    }
+
     _emberEncodeTokensCPU(tokens) {
       const ec = this.ecfg;
       const S = tokens.length;
@@ -1369,11 +1601,45 @@
 
       const useGpu = Boolean(useWebGPU && this.gpuReady && this.device);
       if (!useGpu) {
-        let ctxToks = null;
+        // Non-blocking yielding CPU fallback + ctx clause cache (never freezes UI!)
+        let ctxClauses = null;
         if (ctxText && typeof ctxText === "string" && ctxText.trim()) {
-          ctxToks = this.tokenizer.encode(ctxText).slice(0, maxS);
+          const cached = this._ctxClauseCache.get(ctxText);
+          if (cached) {
+            ctxClauses = cached;
+          } else {
+            let ctks = this.tokenizer.encode(ctxText);
+            if (ctks.length > 0) {
+              if (ctks.length > maxS) ctks = ctks.slice(0, maxS);
+              const cres = await this._emberEncodeTokensCPUAsync(ctks);
+              ctxClauses = cres.clauses.slice(-8);
+              if (this._ctxClauseCache.size >= 16) {
+                const firstKey = this._ctxClauseCache.keys().next().value;
+                this._ctxClauseCache.delete(firstKey);
+              }
+              this._ctxClauseCache.set(ctxText, ctxClauses);
+            }
+          }
         }
-        return this.encodeTokensPairCPU(toks, ctxToks);
+        const mainRes = await this._emberEncodeTokensCPUAsync(toks);
+        if (text && typeof text === "string" && text.length > 0) {
+          if (this._ctxClauseCache.size >= 16) {
+            const firstKey = this._ctxClauseCache.keys().next().value;
+            this._ctxClauseCache.delete(firstKey);
+          }
+          this._ctxClauseCache.set(text, mainRes.clauses.slice(-8));
+        }
+        const zList = [];
+        let ctxLen = 0;
+        if (ctxClauses && ctxClauses.length > 0) {
+          for (let i = 0; i < ctxClauses.length; i++) zList.push(ctxClauses[i]);
+          ctxLen = ctxClauses.length;
+        }
+        zList.push(mainRes.zFull);
+        for (let i = 0; i < mainRes.clauses.length && i < 15; i++) {
+          zList.push(mainRes.clauses[i]);
+        }
+        return await this._sparkEncodeClausesCPUAsync(zList, ctxLen);
       }
 
       // Serialize GPU calls cleanly

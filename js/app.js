@@ -507,6 +507,9 @@
        ---------------------------------------------------------------------- */
     function setStreamingUI(active) {
       isStreaming = active;
+      if (EmberMemory && typeof EmberMemory.setStreamingBusy === "function") {
+        EmberMemory.setStreamingBusy(active);
+      }
       runBtn.classList.toggle("stop", active);
       runBtnLabel.textContent = active ? "Stop" : "Run";
     }
@@ -537,11 +540,11 @@
         skipSave: true,
       });
 
+      activeAbort = new AbortController();
+      setStreamingUI(true);
       syncWorkspace({ scrollToBottom: true });
 
       const streamBlockIdx = virtualBlocks.length - 1;
-      activeAbort = new AbortController();
-      setStreamingUI(true);
 
       let pendingFrame = null;
       let latestPayload = null;

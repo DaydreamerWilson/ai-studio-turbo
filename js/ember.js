@@ -1766,13 +1766,20 @@
       return null;
     }
 
+    setStreamingBusy(busy) {
+      this._streamingBusy = Boolean(busy);
+      if (this._streamingBusy) {
+        this._bgIndexRunning = false;
+      }
+    }
+
     /**
      * Background idle neural indexer: quietly pre-encodes ALL pages (NO lexical gate!) into IndexedDB
      * while the user reads or types, so distant zero-word-overlap semantic search scans 100% of history
      * in <2 ms with zero send-time delay on both desktop and mobile!
      */
     scheduleBackgroundNeuralIndex(session, settings, onProgress = null) {
-      if (!session || !settings?.emberEnabled) return;
+      if (!session || !settings?.emberEnabled || this._streamingBusy) return;
       const mode = settings.emberMode || "spark-v3-webgpu";
       const nInfo = this._getNeuralRuntime(mode);
       if (!nInfo || !nInfo.runtime.loaded) return;
@@ -1790,7 +1797,10 @@
 
       const step = async () => {
         try {
-          if (!this._bgIndexRunning || this._bgIndexSessionId !== session.id || this._bgIndexMode !== mode) return;
+          if (this._streamingBusy || !this._bgIndexRunning || this._bgIndexSessionId !== session.id || this._bgIndexMode !== mode) {
+            this._bgIndexRunning = false;
+            return;
+          }
           if (!neural || !neural.loaded) {
             this._bgIndexRunning = false;
             return;
@@ -1798,7 +1808,7 @@
           idx._ensureNeuralDenseSpace(neural);
           // Find next batch of unencoded pages (oldest first so evicted history is always 100% covered!)
           const pending = [];
-          const batchCap = isMobile ? 2 : 6;
+          const batchCap = isMobile ? 1 : 2;
           for (let i = 0; i < idx.pages.length && pending.length < batchCap; i++) {
             if (!idx.pages[i].denseQ) pending.push(i);
           }
@@ -1808,20 +1818,21 @@
             return;
           }
           await idx.encodeNeuralPages(pending, useGpu, null, null, {
-            maxMs: isMobile ? 220 : 400,
+            maxMs: isMobile ? 120 : 180,
             maxNewPages: batchCap,
           }, neural);
+          if (this._streamingBusy || !this._bgIndexRunning) return;
           if (onProgress) {
             onProgress({ done: idx.neuralEncodedCount, total: idx.pages.length, idleComplete: false });
           }
-          const delayMs = isMobile ? 80 : 30;
+          const delayMs = isMobile ? 160 : 80;
           setTimeout(step, delayMs);
         } catch {
           this._bgIndexRunning = false;
         }
       };
 
-      setTimeout(step, isMobile ? 120 : 40);
+      setTimeout(step, isMobile ? 900 : 600);
     }
 
     /**
@@ -2440,11 +2451,12 @@
           if (neural.loaded) {
             idx._ensureNeuralDenseSpace(neural);
             if (!previewOnly) {
-              // Time-budgeted JIT slice (<320ms mobile / <600ms desktop) + background full-index pre-encoding (zero lexical gate!)
-              const cands = idx.getTopCandidatePageIds(queryText, isMobile ? 4 : 8, firstHotTurnIdx);
+              // Snappy send-time JIT slice (<140ms mobile / <220ms desktop) so Send never stutters;
+              // idle background indexer covers the rest smoothly once streaming finishes.
+              const cands = idx.getTopCandidatePageIds(queryText, isMobile ? 3 : 6, firstHotTurnIdx);
               await idx.encodeNeuralPages(cands, useGpu, signal, null, {
-                maxMs: isMobile ? 320 : 600,
-                maxNewPages: isMobile ? 2 : 6,
+                maxMs: isMobile ? 140 : 220,
+                maxNewPages: isMobile ? 1 : 2,
               }, neural);
               this.scheduleBackgroundNeuralIndex(session, settings);
             }
