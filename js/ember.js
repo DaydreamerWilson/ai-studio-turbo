@@ -1853,21 +1853,69 @@
         }
       }
 
-      // Select topK non-overlapping scene centers, then expand +-expandNeighbors!
+      // Select topK strictly NON-OVERLAPPING scene windows (merging adjacent/overlapping neighbors cleanly
+      // so zero pages are ever duplicated across hits, while freeing topK slots for distinct memories!)
       const chosen = [];
-      const covered = new Set();
-      for (let i = 0; i < scored.length && chosen.length < topK; i++) {
-        const cand = scored[i];
-        if (covered.has(cand.pageIdx)) continue;
-        const lo = Math.max(0, cand.pageIdx - expandNeighbors);
-        const hi = Math.min(N - 1, cand.pageIdx + expandNeighbors);
+      const maxMergedSpan = expandNeighbors * 2 + 4;
+      const buildSpanText = (sLo, sHi) => {
         const parts = [];
-        for (let p = lo; p <= hi; p++) {
+        for (let p = sLo; p <= sHi; p++) {
           if (this.pages[p].turnIndex >= excludeMinTurn) continue;
-          covered.add(p);
           parts.push(this.pages[p].text);
         }
-        if (parts.length === 0) continue;
+        return parts.join("\n");
+      };
+
+      for (let i = 0; i < scored.length; i++) {
+        const cand = scored[i];
+        let lo = Math.max(0, cand.pageIdx - expandNeighbors);
+        let hi = Math.min(N - 1, cand.pageIdx + expandNeighbors);
+        while (lo <= hi && this.pages[lo].turnIndex >= excludeMinTurn) lo++;
+        while (hi >= lo && this.pages[hi].turnIndex >= excludeMinTurn) hi--;
+        if (lo > hi) continue;
+
+        // Check overlap or adjacency with any already-chosen hit
+        let overlapIdx = -1;
+        let multiOverlap = false;
+        for (let c = 0; c < chosen.length; c++) {
+          const h = chosen[c];
+          if (lo <= h.spanEnd + 1 && hi >= h.spanStart - 1) {
+            if (overlapIdx === -1) overlapIdx = c;
+            else { multiOverlap = true; break; }
+          }
+        }
+
+        if (overlapIdx >= 0) {
+          // Merge into existing contiguous scene window if within cap (and doesn't collide with a 2nd window)
+          if (!multiOverlap) {
+            const h = chosen[overlapIdx];
+            const newLo = Math.min(h.spanStart, lo);
+            const newHi = Math.max(h.spanEnd, hi);
+            if (newHi - newLo + 1 <= maxMergedSpan) {
+              // Ensure merged window stays strictly disjoint from all other chosen hits
+              let collidesOther = false;
+              for (let c = 0; c < chosen.length; c++) {
+                if (c === overlapIdx) continue;
+                if (newLo <= chosen[c].spanEnd && newHi >= chosen[c].spanStart) {
+                  collidesOther = true;
+                  break;
+                }
+              }
+              if (!collidesOther && (newLo < h.spanStart || newHi > h.spanEnd)) {
+                h.spanStart = newLo;
+                h.spanEnd = newHi;
+                h.text = buildSpanText(newLo, newHi);
+                const kwHit = matchedKwByPage ? matchedKwByPage.get(cand.pageIdx) : null;
+                if (!h.matchedKw && kwHit) h.matchedKw = kwHit.kw;
+              }
+            }
+          }
+          continue;
+        }
+
+        if (chosen.length >= topK) break;
+        const text = buildSpanText(lo, hi);
+        if (!text) continue;
         const center = this.pages[cand.pageIdx];
         const kwHit = matchedKwByPage ? matchedKwByPage.get(cand.pageIdx) : null;
         chosen.push({
@@ -1884,7 +1932,7 @@
           linkKind: cand.linkKind || "Direct",
           viaTurn: cand.viaTurn !== undefined ? cand.viaTurn : -1,
           matchedKw: kwHit ? kwHit.kw : "",
-          text: parts.join("\n"),
+          text,
         });
       }
 
@@ -2832,8 +2880,8 @@
             backendUsed = `${backendUsed} · ${qr.computeDevice}`;
           }
         } else {
-          // Multi-Query / HyDE Reciprocal Rank Fusion (RRF): rank by score per query before fusing!
-          const rrfMap = new Map();
+          // Multi-Query / HyDE Reciprocal Rank Fusion (RRF): coalesce overlapping page spans across queries!
+          const rrfBuckets = [];
           for (let qi = 0; qi < queryList.length; qi++) {
             const qr = await idx.queryAsync(queryList[qi], {
               topK: Math.max(topK, 5),
@@ -2846,18 +2894,34 @@
             const qHits = (qr.hits || []).slice().sort((a, b) => (b.score || 0) - (a.score || 0));
             for (let r = 0; r < qHits.length; r++) {
               const h = qHits[r];
-              const key = h.text ? h.text.slice(0, 96) : (h.pageId !== undefined ? `p:${h.pageId}` : `t:${h.turnIndex}`);
+              const hLo = h.spanStart !== undefined ? h.spanStart : h.pageIdx;
+              const hHi = h.spanEnd !== undefined ? h.spanEnd : h.pageIdx;
               const rrfAdd = 1.0 / (25 + r + 1);
-              const existing = rrfMap.get(key);
+              let existing = null;
+              for (let b = 0; b < rrfBuckets.length; b++) {
+                const bk = rrfBuckets[b];
+                if (hLo !== undefined && bk.lo !== undefined && hLo <= bk.hi && hHi >= bk.lo) {
+                  existing = bk;
+                  break;
+                }
+                if (h.text && bk.hit.text && h.text.slice(0, 96) === bk.hit.text.slice(0, 96)) {
+                  existing = bk;
+                  break;
+                }
+              }
               if (existing) {
                 existing.rrfScore += rrfAdd;
-                if ((h.score || 0) > (existing.hit.score || 0)) existing.hit = h;
+                if ((h.score || 0) > (existing.hit.score || 0)) {
+                  existing.hit = h;
+                  existing.lo = hLo;
+                  existing.hi = hHi;
+                }
               } else {
-                rrfMap.set(key, { hit: h, rrfScore: rrfAdd });
+                rrfBuckets.push({ hit: h, lo: hLo, hi: hHi, rrfScore: rrfAdd });
               }
             }
           }
-          hits = Array.from(rrfMap.values())
+          hits = rrfBuckets
             .sort((a, b) => (b.rrfScore * 12 + (b.hit.score || 0) * 0.5) - (a.rrfScore * 12 + (a.hit.score || 0) * 0.5))
             .slice(0, topK)
             .map((x) => ({ ...x.hit, score: Number(((x.hit.score || 0) + x.rrfScore * 8).toFixed(3)) }));
