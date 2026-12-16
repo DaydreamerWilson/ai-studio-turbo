@@ -1223,6 +1223,21 @@
       }
     }
 
+    // Wrap ultra-short (<4 token / 1-2 word) strings in a syntactic noun frame so Ember v7's causal
+    // encoder escapes its S=1..2 subword collapse cone (verified: separates sofa/chair/bed from rocket/ocean!)
+    _frameShortSpan(text, neural = null) {
+      const clean = String(text || "").trim();
+      if (!clean) return clean;
+      const tokCount = neural && neural.tokenizer
+        ? neural.tokenizer.encode(clean).length
+        : clean.split(/\s+/).filter(Boolean).length;
+      if (tokCount >= 4) return clean;
+      // Avoid double-wrapping if already a short sentence/clause
+      if (/^(this is about|where is|what is|who is)\b/i.test(clean)) return clean;
+      const stripped = clean.replace(/[.!?]+$/, "").trim();
+      return `This is about the ${stripped}.`;
+    }
+
     // Extract compact 1-3 word keyphrases/entities per page into deduplicated Neural KW Cache (max 1500/session)
     _indexPageKeywords(pageIdx, text, properNouns) {
       const MAX_SESSION_KWS = 1500;
@@ -1237,17 +1252,14 @@
         cands.push(clean);
       };
 
-      // 1) Named entities / proper nouns (prefer multi-word entities like "Captain Vesper", "Pier Seven")
+      // 1) Named entities / proper nouns
       if (Array.isArray(properNouns)) {
         for (let i = 0; i < properNouns.length && cands.length < 3; i++) {
-          if (properNouns[i].includes(" ") || properNouns[i].length >= 5) {
-            pushCand(properNouns[i]);
-          }
+          pushCand(properNouns[i]);
         }
       }
 
-      // 2) High-signal 2-3 word contextual content phrases (e.g. "leather sofa", "living room", "radio frequency")
-      // (Avoid isolated 1-word KWs in neural cache: S=1 single-token inputs collapse in 8K BPE causal encoders!)
+      // 2) High-signal 2-word content bigrams (e.g. "leather sofa", "living room", "radio frequency")
       const rawWords = String(text || "").match(/[A-Za-z][A-Za-z'-]{2,}/g) || [];
       const contentSeq = [];
       for (let i = 0; i < rawWords.length; i++) {
@@ -1257,14 +1269,17 @@
           contentSeq.push({ idx: i, w, wl });
         }
       }
-      for (let i = 0; i + 2 < contentSeq.length && cands.length < 5; i++) {
-        if (contentSeq[i + 1].idx <= contentSeq[i].idx + 2 && contentSeq[i + 2].idx <= contentSeq[i + 1].idx + 2) {
-          pushCand(`${contentSeq[i].wl} ${contentSeq[i + 1].wl} ${contentSeq[i + 2].wl}`);
-        }
-      }
-      for (let i = 0; i + 1 < contentSeq.length && cands.length < 7; i++) {
+      for (let i = 0; i + 1 < contentSeq.length && cands.length < 5; i++) {
         if (contentSeq[i + 1].idx === contentSeq[i].idx + 1) {
           pushCand(`${contentSeq[i].wl} ${contentSeq[i + 1].wl}`);
+        }
+      }
+
+      // 3) Standalone salient content nouns (skip obvious -ly adverbs & -ing participles so noun template stays clean!)
+      for (let i = 0; i < contentSeq.length && cands.length < 9; i++) {
+        const wl = contentSeq[i].wl;
+        if (wl.length >= 4 && !/(?:ly|ing)$/.test(wl)) {
+          pushCand(wl);
         }
       }
 
@@ -1274,7 +1289,7 @@
         let entry = this.kwCache.get(low);
         if (!entry) {
           if (this.kwList.length >= MAX_SESSION_KWS) continue;
-          const hash = `kw:${hashPageText(low)}`;
+          const hash = `kw2:${hashPageText(low)}`;
           const terms = extractLexicalTerms(low);
           const fvec = encodeLocalFloat(low, terms);
           const { q, scale } = quantizeInt8(fvec);
@@ -1360,7 +1375,8 @@
           attachKwDense(e, memHit.q, memHit.scale);
           continue;
         }
-        const z = await neural.encodeText(e.kw, useWebGPU);
+        const framedKw = this._frameShortSpan(e.kw, neural);
+        const z = await neural.encodeText(framedKw, useWebGPU);
         if (signal?.aborted) break;
         semPad.fill(0);
         semPad.set(z.subarray(0, dSem), 0);
@@ -1394,10 +1410,13 @@
       const isShortQuery = qWords <= 5;
       const dim = denseQueryVec.length;
 
-      // Build KW-space centered query vector from raw uncentered z (avoids page-mean vs KW-mean mismatch!)
-      const rawZ = denseQueryVec._rawZ && denseQueryVec._rawZ.length >= dim ? denseQueryVec._rawZ : denseQueryVec;
+      // Build KW-space centered query vector from template-framed short query (exact frame-to-frame cancellation!)
+      const rawZ = (denseQueryVec._kwRawZ && denseQueryVec._kwRawZ.length >= dim)
+        ? denseQueryVec._kwRawZ
+        : (denseQueryVec._rawZ && denseQueryVec._rawZ.length >= dim ? denseQueryVec._rawZ : denseQueryVec);
       const kwN = this.kwNeuralEncodedCount;
-      const alphaKw = kwN >= 8 ? Math.min(0.65, 0.65 * ((kwN - 4) / (kwN + 12))) : 0;
+      // Full mean-centering (alpha -> 0.85) cancels the shared "This is about the ..." template prefix cleanly!
+      const alphaKw = kwN >= 6 ? Math.min(0.85, 0.85 * ((kwN - 3) / (kwN + 8))) : 0;
       const qKw = new Float32Array(dim);
       const invKw = alphaKw > 0 && this.kwDenseSum ? alphaKw / kwN : 0;
       let qss = 0;
@@ -1417,13 +1436,11 @@
         if (muDot > 0) kwBias = alphaKw * muDot;
       }
 
-      const minCos = isShortQuery ? 0.52 : 0.48;
-      // Pass 1: find the SINGLE highest-scoring multi-word KW per page
+      const minCos = isShortQuery ? 0.16 : 0.34;
+      // Pass 1: find the SINGLE highest-scoring KW per page (framed 1-3 word KWs!)
       for (let i = 0; i < this.kwList.length; i++) {
         const entry = this.kwList[i];
         if (!entry.denseQ || entry.denseQ.length !== dim || !entry.denseScale) continue;
-        // Skip 1-word entries for neural dot (guards against single-token cone false positives)
-        if (!entry.kw.includes(" ") && entry.kw.length < 6) continue;
         let dot = 0;
         const qv = entry.denseQ;
         for (let d = 0; d < dim; d++) dot += qKw[d] * qv[d];
@@ -1439,11 +1456,11 @@
         }
       }
 
-      // Pass 2: apply ONE bounded additive/max lift per page (strictly capped <= 1.0)
+      // Pass 2: apply ONE bounded lift per page (strictly capped <= 1.0)
       for (const [pid, hit] of matchedKwByPage.entries()) {
         const boosted = isShortQuery
-          ? Math.max(semScores[pid], Math.min(1.0, semScores[pid] * 0.5 + hit.cos * 0.55))
-          : Math.max(semScores[pid], Math.min(1.0, semScores[pid] + 0.20 * hit.cos));
+          ? Math.max(semScores[pid], Math.min(1.0, semScores[pid] * 0.45 + hit.cos * 0.85))
+          : Math.max(semScores[pid], Math.min(1.0, semScores[pid] + 0.25 * hit.cos));
         semScores[pid] = Math.min(1.0, boosted);
       }
       return matchedKwByPage;
@@ -1542,9 +1559,10 @@
           continue;
         }
         const prevCtx = isSpark && pg.id > 0 ? this.pages[pg.id - 1]?.text || null : null;
+        const pgTextForNeural = this._frameShortSpan(pg.text, neural);
         const z = isSpark
-          ? await neural.encodeText(pg.text, useWebGPU, prevCtx)
-          : await neural.encodeText(pg.text, useWebGPU);
+          ? await neural.encodeText(pgTextForNeural, useWebGPU, prevCtx)
+          : await neural.encodeText(pgTextForNeural, useWebGPU);
         if (signal?.aborted) break;
         semPad.fill(0);
         semPad.set(z.subarray(0, dSem), 0);
@@ -1685,7 +1703,10 @@
       if (!neural || !neural.loaded) return null;
       const targetDim = neural.cfg.d_model;
       const dSem = targetDim - (neural.cfg.meta_dims || 0);
+      const framedQ = this._frameShortSpan(queryText, neural);
+      const isShortFramed = framedQ !== String(queryText || "").trim();
       const z = await neural.encodeText(queryText, useWebGPU);
+      const kwRawZ = isShortFramed ? await neural.encodeText(framedQ, useWebGPU) : z;
       const qVec = new Float32Array(targetDim);
       const encodedPages = this.neuralEncodedCount;
       // Adaptive anisotropic cone removal ("All-but-the-Top"):
@@ -1711,6 +1732,7 @@
       }
       qVec._anisoBias = alpha > 0 && muDot > 0 ? alpha * muDot : 0;
       qVec._rawZ = z;
+      qVec._kwRawZ = kwRawZ;
       return qVec;
     }
 
