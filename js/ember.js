@@ -1877,6 +1877,7 @@
       const kvCompressionRatio = vecBytes > 0 ? equivFp16KvBytes / vecBytes : 0;
       return {
         numPages: this.pages.length,
+        numNeuralPages: this.neuralEncodedCount || 0,
         numFacts: this.facts.length,
         numPinned: this.facts.filter((f) => f.manual || f.pinned).length,
         numProtectedEntities: this.protectedEntities.size,
@@ -2057,10 +2058,39 @@
       return null;
     }
 
+    setBackgroundProgressListener(fn) {
+      this._bgProgressListener = typeof fn === "function" ? fn : null;
+    }
+
+    _emitBackgroundProgress(payload) {
+      if (this._bgProgressListener) {
+        try { this._bgProgressListener(payload); } catch {}
+      }
+    }
+
+    getBackgroundStatus(session) {
+      const idx = session ? this.indices.get(session.id) : null;
+      const total = idx ? idx.pages.length : 0;
+      const done = idx ? (idx.neuralEncodedCount || 0) : 0;
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      const running = Boolean(this._bgIndexRunning && session && this._bgIndexSessionId === session.id);
+      const paused = Boolean(this._isBackgroundPaused());
+      return {
+        sessionId: session?.id || null,
+        done,
+        total,
+        pct,
+        running,
+        paused,
+        complete: total > 0 && done >= total,
+      };
+    }
+
     setStreamingBusy(busy) {
       this._streamingBusy = Boolean(busy);
       if (this._streamingBusy) {
         this._bgIndexRunning = false;
+        this._emitBackgroundProgress({ sessionId: this._bgIndexSessionId, paused: true, running: false });
       }
     }
 
@@ -2068,6 +2098,7 @@
       this._uiBusy = Boolean(busy);
       if (this._uiBusy) {
         this._bgIndexRunning = false;
+        this._emitBackgroundProgress({ sessionId: this._bgIndexSessionId, paused: true, running: false });
       }
     }
 
@@ -2104,6 +2135,13 @@
       const useGpu = settings.emberWebGPU !== false;
       const isMobile = this.isMobileDevice();
 
+      const notify = (done, total, idleComplete, running, paused = false) => {
+        const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+        const ev = { sessionId: session.id, done, total, pct, idleComplete, running, paused };
+        if (onProgress) onProgress(ev);
+        this._emitBackgroundProgress(ev);
+      };
+
       const scheduleNext = (delayMs) => {
         if (this._bgIndexTimer) clearTimeout(this._bgIndexTimer);
         this._bgIndexTimer = setTimeout(() => {
@@ -2120,10 +2158,12 @@
         try {
           if (this._isBackgroundPaused() || !this._bgIndexRunning || this._bgIndexSessionId !== session.id || this._bgIndexMode !== mode) {
             this._bgIndexRunning = false;
+            notify(idx.neuralEncodedCount, idx.pages.length, false, false, this._isBackgroundPaused());
             return;
           }
           if (!neural || !neural.loaded) {
             this._bgIndexRunning = false;
+            notify(idx.neuralEncodedCount, idx.pages.length, false, false, false);
             return;
           }
           // Politely defer whenever user is actively scrolling, typing, or clicking (eliminates micro-stutter!)
@@ -2143,23 +2183,34 @@
           }
           if (pending.length === 0) {
             this._bgIndexRunning = false;
-            if (onProgress) onProgress({ done: idx.pages.length, total: idx.pages.length, idleComplete: true });
+            notify(idx.pages.length, idx.pages.length, true, false, false);
             return;
           }
+          notify(idx.neuralEncodedCount, idx.pages.length, false, true, false);
           await idx.encodeNeuralPages(pending, useGpu, null, null, {
             maxMs: isMobile ? 120 : 180,
             maxNewPages: 1,
           }, neural);
-          if (this._isBackgroundPaused() || !this._bgIndexRunning) return;
-          if (onProgress) {
-            onProgress({ done: idx.neuralEncodedCount, total: idx.pages.length, idleComplete: false });
+          if (this._isBackgroundPaused() || !this._bgIndexRunning) {
+            notify(idx.neuralEncodedCount, idx.pages.length, false, false, this._isBackgroundPaused());
+            return;
           }
+          const doneNow = idx.neuralEncodedCount;
+          const totalNow = idx.pages.length;
+          if (doneNow >= totalNow) {
+            this._bgIndexRunning = false;
+            notify(totalNow, totalNow, true, false, false);
+            return;
+          }
+          notify(doneNow, totalNow, false, true, false);
           scheduleNext(isMobile ? 450 : 280);
         } catch {
           this._bgIndexRunning = false;
+          notify(idx.neuralEncodedCount, idx.pages.length, false, false, false);
         }
       };
 
+      notify(idx.neuralEncodedCount, idx.pages.length, idx.neuralEncodedCount >= idx.pages.length, idx.neuralEncodedCount < idx.pages.length, false);
       scheduleNext(isMobile ? 1500 : 1200);
     }
 

@@ -2234,6 +2234,28 @@ input[type="range"] {
   border: 1px solid rgba(138, 180, 248, 0.35);
 }
 
+.ember-encode-card {
+  gap: 8px;
+}
+
+.ember-encode-head,
+.ember-encode-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ember-encode-track {
+  height: 7px;
+}
+
+.ember-index-now-btn {
+  padding: 3px 10px;
+  font-size: 11px;
+  height: auto;
+}
+
 .ember-pane {
   display: flex;
   flex-direction: column;

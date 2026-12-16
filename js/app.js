@@ -126,6 +126,7 @@
     let emberLedgerFilterTimer = null;
     let emberLedgerShowAll = false;
     let emberPreviewSeq = 0;
+    let emberManualIndexAbort = null;
     let emberSearchAbort = null;
     let emberSearchSeq = 0;
     let emberNeuralLoadFailed = false;
@@ -1253,12 +1254,15 @@ for await (const chunk of response) {
       }
 
       const pages = meta.stats?.numPages || 0;
+      const neuralPages = meta.stats?.numNeuralPages || 0;
       const facts = meta.stats?.numFacts || 0;
       const vecKb = ((meta.stats?.vectorBytes || 0) / 1024).toFixed(1);
+      const neuralSuffix = pages > 0 && getActiveNeuralInfo() ? ` · ${neuralPages}/${pages} neural` : "";
       emberMiniStats.textContent = meta.compressed
-        ? `${pages.toLocaleString()} pages · ${facts} facts · ${formatCompactNumber(meta.fullTokens)} → ${formatCompactNumber(meta.sentTokens)} tok (${ratioStr})`
-        : `${pages.toLocaleString()} pages · ${facts} facts · ${vecKb} KB INT8`;
+        ? `${pages.toLocaleString()} pages${neuralSuffix} · ${facts} facts · ${formatCompactNumber(meta.fullTokens)} → ${formatCompactNumber(meta.sentTokens)} tok (${ratioStr})`
+        : `${pages.toLocaleString()} pages${neuralSuffix} · ${facts} facts · ${vecKb} KB INT8`;
       emberLedgerTabCount.textContent = String(facts);
+      updateEmberEncodingProgressUI();
 
       // Update Overview cards if present
       $("ember-stat-compression").textContent = ratioStr;
@@ -1305,22 +1309,171 @@ for await (const chunk of response) {
       const estSent = Math.min(fullTok, budget);
       const estRatio = estSent > 0 && fullTok > estSent ? fullTok / estSent : 1.0;
 
+      const bg = EmberMemory.getBackgroundStatus(session);
+      const encPctStr = bg.running && !bg.complete && bg.total > 0 ? ` · ${bg.pct}%` : "";
       emberBtn.classList.toggle("active", enabled);
       emberBtn.classList.toggle("compressing", enabled && estRatio > 1.15);
       if (!enabled) {
         emberBtnLabel.textContent = "Ember (Off)";
       } else if (estRatio > 1.15) {
-        emberBtnLabel.textContent = `Ember · ${formatCompactRatio(estRatio)}`;
+        emberBtnLabel.textContent = `Ember · ${formatCompactRatio(estRatio)}${encPctStr}`;
       } else {
-        emberBtnLabel.textContent = "Ember";
+        emberBtnLabel.textContent = encPctStr ? `Ember${encPctStr}` : "Ember";
       }
 
       const vecKb = (stats.vectorBytes / 1024).toFixed(1);
+      const neuralSuffix = stats.numPages > 0 && getActiveNeuralInfo() ? ` · ${stats.numNeuralPages}/${stats.numPages} neural` : "";
       emberMiniStats.textContent =
         estRatio > 1.15
-          ? `${stats.numPages.toLocaleString()} pages · ${stats.numFacts} facts · ~${formatCompactRatio(estRatio)} savings (${vecKb} KB INT8)`
-          : `${stats.numPages.toLocaleString()} pages · ${stats.numFacts} facts · ${vecKb} KB INT8`;
+          ? `${stats.numPages.toLocaleString()} pages${neuralSuffix} · ${stats.numFacts} facts · ~${formatCompactRatio(estRatio)} savings (${vecKb} KB INT8)`
+          : `${stats.numPages.toLocaleString()} pages${neuralSuffix} · ${stats.numFacts} facts · ${vecKb} KB INT8`;
       emberLedgerTabCount.textContent = String(stats.numFacts);
+      updateEmberEncodingProgressUI();
+    }
+
+    function updateEmberEncodingProgressUI() {
+      if (!EmberMemory) return;
+      const session = store.getActiveSession();
+      const info = getActiveNeuralInfo();
+      const neural = info?.runtime;
+      const idx = session ? EmberMemory.getIndex(session) : null;
+      const total = idx ? idx.pages.length : 0;
+      const done = idx ? (idx.neuralEncodedCount || 0) : 0;
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      const bg = EmberMemory.getBackgroundStatus(session);
+      const manualActive = Boolean(emberManualIndexAbort);
+      const isIndexing = manualActive || bg.running;
+
+      // 1) Update modal Neural Page Encoding strip
+      const cardEl = $("ember-encode-card");
+      const summaryEl = $("ember-encode-summary");
+      const stateEl = $("ember-encode-state");
+      const fillEl = $("ember-encode-fill");
+      const btnEl = $("ember-index-now-btn");
+      if (cardEl) {
+        cardEl.hidden = !info;
+      }
+      if (info && summaryEl && stateEl && fillEl && btnEl) {
+        summaryEl.textContent = `${done.toLocaleString()} / ${total.toLocaleString()} pages (${pct}%)`;
+        fillEl.style.width = `${pct}%`;
+        if (total === 0) {
+          stateEl.textContent = "Empty";
+          stateEl.classList.remove("active");
+          btnEl.textContent = "Index all";
+          btnEl.disabled = true;
+        } else if (manualActive) {
+          stateEl.textContent = "Encoding…";
+          stateEl.classList.add("active");
+          btnEl.textContent = "Stop";
+          btnEl.disabled = false;
+        } else if (done >= total) {
+          stateEl.textContent = "100% Indexed ✓";
+          stateEl.classList.add("active");
+          btnEl.textContent = "Indexed ✓";
+          btnEl.disabled = true;
+        } else if (!neural?.loaded) {
+          stateEl.textContent = neural?.loadingPromise ? "Loading model…" : "Model not loaded";
+          stateEl.classList.remove("active");
+          btnEl.textContent = `Load & index (${total - done})`;
+          btnEl.disabled = Boolean(neural?.loadingPromise);
+        } else if (bg.running) {
+          stateEl.textContent = "Indexing in background…";
+          stateEl.classList.add("active");
+          btnEl.textContent = `Index now (${total - done})`;
+          btnEl.disabled = false;
+        } else {
+          stateEl.textContent = !emberModal.hidden ? "Paused while inspecting" : "Pending";
+          stateEl.classList.remove("active");
+          btnEl.textContent = `Index remaining (${total - done})`;
+          btnEl.disabled = false;
+        }
+      }
+
+      // 2) Update sidebar neural status bar & top toolbar badge when model is loaded (not downloading)
+      if (info && neural && neural.loaded && !neural.loadingPromise && emberNeuralStatus) {
+        const st = neural.getStatus();
+        const devTag = st.gpuReady ? `WebGPU (${st.adapterName || "GPU"})` : "CPU";
+        if (total > 0 && done < total) {
+          emberNeuralStatus.textContent = isIndexing
+            ? `Encoding pages ${done}/${total} (${pct}%) · ${devTag}`
+            : `Encoded ${done}/${total} pages (${pct}%) · ${devTag}`;
+          if (emberNeuralTrack && emberNeuralFill) {
+            emberNeuralTrack.hidden = false;
+            emberNeuralFill.style.width = `${pct}%`;
+          }
+          if (emberLoadNeuralBtn) {
+            emberLoadNeuralBtn.textContent = isIndexing ? `${pct}%` : "Index";
+            emberLoadNeuralBtn.disabled = isIndexing;
+          }
+        } else {
+          emberNeuralStatus.textContent = total > 0
+            ? `${info.shortName} · ${total}/${total} indexed · ${devTag}`
+            : `${info.shortName} Ready · ${devTag}`;
+          if (emberNeuralTrack) emberNeuralTrack.hidden = true;
+          if (emberLoadNeuralBtn) {
+            emberLoadNeuralBtn.textContent = "Ready ✓";
+            emberLoadNeuralBtn.disabled = true;
+          }
+        }
+      }
+
+      // 3) Reflect live % on top-bar Ember pill while encoding
+      if (store.settings.emberEnabled && total > 0 && isIndexing && done < total) {
+        const curText = emberBtnLabel.textContent || "Ember";
+        const base = curText.replace(/\s·\s\d+%$/, "");
+        emberBtnLabel.textContent = `${base} · ${pct}%`;
+      } else if (store.settings.emberEnabled && emberBtnLabel.textContent.includes("%")) {
+        emberBtnLabel.textContent = emberBtnLabel.textContent.replace(/\s·\s\d+%$/, "");
+      }
+    }
+
+    async function runManualIndexAllPages() {
+      if (!EmberMemory) return;
+      if (emberManualIndexAbort) {
+        emberManualIndexAbort.abort();
+        emberManualIndexAbort = null;
+        updateEmberEncodingProgressUI();
+        return;
+      }
+      const session = store.getActiveSession();
+      const info = getActiveNeuralInfo();
+      if (!session || !info || !info.runtime) return;
+      const neural = info.runtime;
+      if (!neural.loaded) {
+        const ok = await loadEmberNeuralEncoder(true);
+        if (!ok) return;
+      }
+      const idx = EmberMemory.getIndex(session);
+      idx._ensureNeuralDenseSpace(neural);
+      const missingIds = [];
+      for (let i = 0; i < idx.pages.length; i++) {
+        if (!idx.pages[i].denseQ) missingIds.push(i);
+      }
+      if (missingIds.length === 0) {
+        updateEmberEncodingProgressUI();
+        return;
+      }
+
+      const controller = new AbortController();
+      emberManualIndexAbort = controller;
+      updateEmberEncodingProgressUI();
+      try {
+        const useGpu = store.settings.emberWebGPU !== false;
+        await idx.encodeNeuralPages(
+          missingIds,
+          useGpu,
+          controller.signal,
+          () => updateEmberEncodingProgressUI(),
+          null,
+          neural
+        );
+      } finally {
+        if (emberManualIndexAbort === controller) {
+          emberManualIndexAbort = null;
+        }
+        updateEmberEncodingProgressUI();
+        refreshEmberSummaryUI();
+      }
     }
 
     async function refreshEmberOverviewPreview() {
@@ -1531,18 +1684,20 @@ for await (const chunk of response) {
 
         const tNeural0 = performance.now();
         idx._ensureNeuralDenseSpace(neural);
-        // Only neural-encode up to 16 top candidate pages (or all pages for small chats <= 24 pages)
-        const candLimit = idx.pages.length <= 24 ? idx.pages.length : Math.max(16, topK * 3);
+        // Encode all pages for sessions <= 48 pages (zero lexical gate!), or top candidates + unencoded tail on huge sessions
+        const candLimit = idx.pages.length <= 48 ? idx.pages.length : Math.max(24, topK * 4);
         const candIds = idx.getTopCandidatePageIds(q, candLimit);
         const uncachedCount = candIds.reduce((n, pid) => n + (idx.pages[pid]?.denseQ ? 0 : 1), 0);
 
         if (uncachedCount > 0) {
           await idx.encodeNeuralPages(candIds, useGpu, signal, ({ done, total }) => {
             if (!signal.aborted && seq === emberSearchSeq) {
-              metaEl.textContent = `Reranking with ${searchNeural.shortName} (${done}/${total} pages cached)…`;
+              metaEl.textContent = `Encoding with ${searchNeural.shortName} (${done}/${total} pages)…`;
+              updateEmberEncodingProgressUI();
             }
           }, null, neural);
           if (signal.aborted || seq !== emberSearchSeq) return;
+          updateEmberEncodingProgressUI();
         }
 
         const denseQueryVec = await idx.encodeNeuralQuery(q, useGpu, neural);
@@ -1560,7 +1715,10 @@ for await (const chunk of response) {
         const label = nst.gpuReady && useGpu
           ? `${searchNeural.shortName} · WebGPU (${nst.adapterName || "GPU"})`
           : `${searchNeural.shortName} · CPU`;
-        metaEl.textContent = `Found ${neuralRes.hits.length} scene windows across ${idx.pages.length.toLocaleString()} pages (${idx.neuralEncodedCount}/${idx.pages.length} neural-cached) in ${totalNeuralMs.toFixed(1)} ms (${label}).`;
+        const coverageNote = idx.neuralEncodedCount < idx.pages.length
+          ? ` — click "Index remaining" in Overview for 100% semantic coverage`
+          : "";
+        metaEl.textContent = `Found ${neuralRes.hits.length} scene windows across ${idx.pages.length.toLocaleString()} pages (${idx.neuralEncodedCount}/${idx.pages.length} neural-encoded) in ${totalNeuralMs.toFixed(1)} ms (${label})${coverageNote}.`;
         renderEmberSearchHits(neuralRes.hits, resultsEl);
       }
     }
@@ -1588,6 +1746,10 @@ for await (const chunk of response) {
 
     function closeEmberModal() {
       cancelEmberLiveSearch();
+      if (emberManualIndexAbort) {
+        emberManualIndexAbort.abort();
+        emberManualIndexAbort = null;
+      }
       emberModal.hidden = true;
       if (EmberMemory && typeof EmberMemory.setUiBusy === "function") {
         EmberMemory.setUiBusy(false);
@@ -1595,6 +1757,7 @@ for await (const chunk of response) {
           EmberMemory.scheduleBackgroundNeuralIndex(store.getActiveSession(), store.settings);
         }
       }
+      updateEmberEncodingProgressUI();
     }
 
     function openEmberModal(tab = "overview") {
@@ -1608,8 +1771,17 @@ for await (const chunk of response) {
       }
       emberModal.hidden = false;
       renderEmberModalActiveTab();
+      updateEmberEncodingProgressUI();
       if (tab === "search") $("ember-search-input").focus();
     }
+
+    // Live background encoding progress updates (sidebar bar, top Ember pill, modal progress strip)
+    if (EmberMemory && typeof EmberMemory.setBackgroundProgressListener === "function") {
+      EmberMemory.setBackgroundProgressListener(() => {
+        updateEmberEncodingProgressUI();
+      });
+    }
+    $("ember-index-now-btn")?.addEventListener("click", runManualIndexAllPages);
 
     // Pause background neural GPU/CPU slices while user is actively scrolling, typing, or tapping
     if (EmberMemory && typeof EmberMemory.noteUserActivity === "function") {
@@ -1820,7 +1992,14 @@ for await (const chunk of response) {
     });
 
     if (emberLoadNeuralBtn) {
-      emberLoadNeuralBtn.addEventListener("click", () => loadEmberNeuralEncoder(true));
+      emberLoadNeuralBtn.addEventListener("click", () => {
+        const info = getActiveNeuralInfo();
+        if (info?.runtime?.loaded) {
+          runManualIndexAllPages();
+        } else {
+          loadEmberNeuralEncoder(true);
+        }
+      });
     }
 
     emberWebgpuToggle.addEventListener("change", async () => {
