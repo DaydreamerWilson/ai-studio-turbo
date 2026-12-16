@@ -34,7 +34,7 @@
     const totalTurns = session.turns.length;
     const totalTokens = session.totalTokens.toLocaleString();
     const emberNote = emberMeta
-      ? `\nEmber v5 Memory [${emberMeta.backendUsed}]: ${emberMeta.fullTokens.toLocaleString()} -> ${emberMeta.sentTokens.toLocaleString()} tok (${emberMeta.savingsRatio.toFixed(1)}x compression, ${emberMeta.queryMs.toFixed(2)} ms | ${emberMeta.stats.numPages} concept pages, ${emberMeta.stats.numFacts} ledger facts, ${emberMeta.retrievedCount} retrieved scenes).`
+      ? `\nEmber Memory [${emberMeta.backendUsed}]: ${emberMeta.fullTokens.toLocaleString()} -> ${emberMeta.sentTokens.toLocaleString()} tok (${emberMeta.savingsRatio.toFixed(1)}x compression, ${emberMeta.queryMs.toFixed(2)} ms | ${emberMeta.stats.numPages} concept pages, ${emberMeta.stats.numFacts} ledger facts, ${emberMeta.retrievedCount} retrieved scenes).`
       : "";
 
     if (settings.structuredOutput) {
@@ -66,7 +66,7 @@
               answer: `Processed your prompt ("${prompt.slice(0, 80)}${prompt.length > 80 ? "..." : ""}") with zero DOM lag.`,
               highlights: [
                 "O(log N) Fenwick-tree virtual scroll offset resolution",
-                "Ember v5 concept-page + Fact Ledger context compression",
+                "Ember v7 + Spark v4 concept-page + Fact Ledger context compression",
                 "Automatic mega-message chunking for 200k+ char turns",
               ],
             },
@@ -166,8 +166,8 @@ Notice how both the table and syntax-highlighted code block are compiled once an
             .join("\n")}`
         : "";
       const modeHeader = isToolMode
-        ? `Ember v5 On-Demand Tool Mode (${emberMeta.backendUsed} · ${calls.length} tool call${calls.length === 1 ? "" : "s"})`
-        : `Ember v5 Native Feed Active (${emberMeta.backendUsed})`;
+        ? `Ember On-Demand Tool Mode (${emberMeta.backendUsed} · ${calls.length} tool call${calls.length === 1 ? "" : "s"})`
+        : `Ember Native Feed Active (${emberMeta.backendUsed})`;
       const toolSummaryLine = isToolMode
         ? calls.length > 0
           ? `\n- **On-Demand Tool Calls**: ${calls.map((c) => `\`${c.name}\` (${c.summary})`).join(" · ")}`
@@ -187,7 +187,7 @@ I received your prompt across a **${totalTokens}-token** active context window (
 ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}${session.systemInstruction ? `- **System instruction active**: _"${session.systemInstruction.slice(0, 90)}${session.systemInstruction.length > 90 ? "..." : ""}"_\n` : ""}${emberSection}
 #### Live Performance Verification
 1. Click **Ember** in the top bar to inspect live concept pages, the **World-State Fact Ledger**, and exact API payloads.
-2. Open the **Stress Lab** on the left to inject **+1,000 turns** or **+1M tokens**, then ask about any earlier turn to watch Ember v5 compress the prompt down to ~**${Number(settings.emberBudgetTokens || 6000).toLocaleString()} tok**.
+2. Open the **Stress Lab** on the left to inject **+1,000 turns** or **+1M tokens**, then ask about any earlier turn to watch Ember compress the prompt down to ~**${Number(settings.emberBudgetTokens || 6000).toLocaleString()} tok**.
 3. Want real Gemini responses? Paste your Gemini API key in **Run settings → API Connection** (stored only in your browser).`,
     };
   }
@@ -525,7 +525,7 @@ ${toolsActive.length ? `- **Enabled tools**: ${toolsActive.join(", ")}\n` : ""}$
           role: "user",
           parts: [
             ...lastUser.parts,
-            { text: `\n\n[Ember v5 Retrieved Evidence]\n${evText}\n[End Evidence — Provide your complete response now.]` },
+            { text: `\n\n[Ember Retrieved Evidence]\n${evText}\n[End Evidence — Provide your complete response now.]` },
           ],
         };
       }

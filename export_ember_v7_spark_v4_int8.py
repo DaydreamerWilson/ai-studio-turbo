@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Export Neuronlab's trained Ember v6.2 Dual encoder (ember_v62_dual_d1024_6e4d.nemb2)
-and Spark v3.1 Z-Space Retriever (spark_v31_dual_res_1ep_4l_d1024_r1024.nspark)
+Export Neuronlab's trained Ember v7 Split-Subspace encoder (ember_v7_split_d1024_6e4d.nemb2, NLEMB006)
+and Spark v4 6L 3B-trained Z-Space Retriever (spark_v4_v7_6l_d1024_r1024.nspark, NLSPK003)
 to compact, 16-byte-aligned per-row symmetric INT8 binaries for browser WebGPU / CPU
 execution in ai-studio-turbo:
-  - models/ember_v62_enc_int8.bin  (EMBV6Q81, ~72.6 MiB)
-  - models/spark_v31_int8.bin      (SPKV3Q81, ~44.2 MiB)
-Also verifies exact FP32 vs INT8 cosine parity (>0.9995) end-to-end (Ember -> Spark)
+  - models/ember_v7_enc_int8.bin  (EMBV7Q81, ~69.5 MiB)
+  - models/spark_v4_int8.bin      (SPKV4Q81, ~62.5 MiB)
+Also verifies exact FP32 vs INT8 cosine parity (>0.999) end-to-end (Ember v7 -> Spark v4)
+including Split-Subspace 1/sqrt(2) normalization and residual_dims=512 skip,
 and writes parity reference vectors for Node.js verification.
 """
 from __future__ import annotations
@@ -19,11 +20,11 @@ import time
 from pathlib import Path
 import numpy as np
 
-DEFAULT_EMBER_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\ember_v62_dual_d1024_6e4d.nemb2")
-DEFAULT_SPARK_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\spark_v31_dual_res_1ep_4l_d1024_r1024.nspark")
-DEFAULT_EMBER_OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\ember_v62_enc_int8.bin")
-DEFAULT_SPARK_OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\spark_v31_int8.bin")
-PARITY_REF_OUT    = Path(r"C:\Users\wilso\.gemini\antigravity-cli\brain\381a770c-598a-4303-8ee9-97b4125e1b3e\scratch\spark_v31_web_parity_ref.json")
+DEFAULT_EMBER_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\ember_v7_split_d1024_6e4d.nemb2")
+DEFAULT_SPARK_SRC = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\Neuronlab\data\concepts\spark_v4_v7_6l_d1024_r1024.nspark")
+DEFAULT_EMBER_OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\ember_v7_enc_int8.bin")
+DEFAULT_SPARK_OUT = Path(r"C:\Users\wilso\OneDrive\Documents\Sandbox\ai-studio-turbo\models\spark_v4_int8.bin")
+PARITY_REF_OUT    = Path(r"C:\Users\wilso\.gemini\antigravity-cli\brain\381a770c-598a-4303-8ee9-97b4125e1b3e\scratch\ember_v7_spark_v4_web_parity_ref.json")
 
 
 def read_fvec(f) -> np.ndarray:
@@ -104,6 +105,22 @@ def rope_np(x: np.ndarray, h: int, theta: float) -> np.ndarray:
     return out.reshape(T, D)
 
 
+def normalize_ember_sem_np(z_s: np.ndarray, sem_ret_dims: int) -> np.ndarray:
+    """Exact match to Neuronlab normalize_ember2_sem_cpu (NLEMB006 Split-Subspace!)."""
+    D_sem = z_s.shape[0]
+    out = z_s.astype(np.float32).copy()
+    if 0 < sem_ret_dims < D_sem:
+        c_half = 0.7071067811865475  # 1 / sqrt(2)
+        ss0 = float(np.sum(out[:sem_ret_dims] * out[:sem_ret_dims]))
+        out[:sem_ret_dims] *= c_half / math.sqrt(ss0 + 1e-12)
+        ss1 = float(np.sum(out[sem_ret_dims:] * out[sem_ret_dims:]))
+        out[sem_ret_dims:] *= c_half / math.sqrt(ss1 + 1e-12)
+    else:
+        ss = float(np.sum(out * out))
+        out *= 1.0 / math.sqrt(ss + 1e-12)
+    return out
+
+
 def ember_encode_and_segment_np(tokens: list[int], cfg: dict, w: dict, deq: bool = False) -> tuple[np.ndarray, list[np.ndarray]]:
     D = cfg["d_model"]
     H = cfg["num_heads"]
@@ -113,6 +130,7 @@ def ember_encode_and_segment_np(tokens: list[int], cfg: dict, w: dict, deq: bool
     theta = cfg["rope_theta"]
     M = cfg["meta_dims"]
     D_sem = D - M
+    sem_ret_dims = int(cfg.get("sem_ret_dims", 0))
     S = len(tokens)
 
     def get_w(name: str, shape: tuple[int, int]) -> np.ndarray:
@@ -173,8 +191,7 @@ def ember_encode_and_segment_np(tokens: list[int], cfg: dict, w: dict, deq: bool
         ex = np.exp(sc)
         a = ex / (np.sum(ex) + 1e-12)
         pooled = (a[:, None] * h_sub).sum(axis=0)
-        z_s = pooled @ w_sem.T + b_sem
-        z_s = z_s / math.sqrt(float(np.sum(z_s * z_s)) + 1e-12)
+        z_s = normalize_ember_sem_np(pooled @ w_sem.T + b_sem, sem_ret_dims)
         raw_m = pooled @ w_meta.T + b_meta
         z_m = 1.0 / (1.0 + np.exp(-raw_m))
         return np.concatenate([z_s, z_m]).astype(np.float32)
@@ -253,10 +270,12 @@ def spark_encode_np(z_list: list[np.ndarray], ctx_len: int, cfg: dict, w: dict, 
     out = pooled @ get_w("w_out", (R, D)).T + w["b_out"]
 
     if cfg.get("residual_skip", False):
-        copy_d = min(R, Z_sem)
+        res_dims = int(cfg.get("residual_dims", 0))
+        copy_d = min(R, Z_sem, res_dims) if res_dims > 0 else min(R, Z_sem)
         z_anchor = z_list[C][:copy_d]
-        nrm = math.sqrt(float(np.sum(z_anchor * z_anchor)) + 1e-12)
-        out[:copy_d] += z_anchor / nrm
+        zss = float(np.sum(z_anchor * z_anchor))
+        if zss > 1e-12:
+            out[:copy_d] += z_anchor / math.sqrt(zss)
 
     out = out / math.sqrt(float(np.sum(out * out)) + 1e-12)
     return out.astype(np.float32)
@@ -265,9 +284,12 @@ def spark_encode_np(z_list: list[np.ndarray], ctx_len: int, cfg: dict, w: dict, 
 def export_ember(src: Path, out: Path) -> tuple[dict, dict, dict]:
     with open(src, "rb") as f:
         magic = f.read(8)
-        assert magic in (b"NLEMB004", b"NLEMB005"), f"Unexpected Ember magic: {magic}"
+        assert magic in (b"NLEMB004", b"NLEMB005", b"NLEMB006"), f"Unexpected Ember magic: {magic}"
         qs = struct.unpack("<13Q", f.read(13 * 8))
         fs = struct.unpack("<8f", f.read(8 * 4))
+        sem_ret_dims = 0
+        if magic == b"NLEMB006":
+            (sem_ret_dims,) = struct.unpack("<Q", f.read(8))
         cfg = {
             "vocab_size": qs[0],
             "d_model": qs[1],
@@ -284,8 +306,10 @@ def export_ember(src: Path, out: Path) -> tuple[dict, dict, dict]:
             "max_span_len": qs[12],
             "rope_theta": float(fs[6]),
             "rms_eps": float(fs[7]),
+            "sem_ret_dims": int(sem_ret_dims),
         }
-        assert cfg["monarch_groups"] == 1, f"Expected Dense G=1 Ember v6.2, got G={cfg['monarch_groups']}"
+        assert cfg["monarch_groups"] == 1, f"Expected Dense G=1 Ember v7, got G={cfg['monarch_groups']}"
+        assert cfg["sem_ret_dims"] == 512, f"Expected Ember v7 sem_ret_dims=512, got {cfg['sem_ret_dims']}"
         bpe_magic = f.read(8)
         assert bpe_magic == b"NLBPE001", f"Expected NLBPE001, got {bpe_magic}"
         (n_merges,) = struct.unpack("<I", f.read(4))
@@ -350,21 +374,24 @@ def export_ember(src: Path, out: Path) -> tuple[dict, dict, dict]:
         add_q8(p + "w_up", w_fp32[p + "w_up"].reshape(F, D))
         add_q8(p + "w_down", w_fp32[p + "w_down"].reshape(D, F))
 
-    sz = write_packed_bin(out, b"EMBV6Q81", cfg, tensors)
-    print(f"[export] Ember v6.2 INT8 -> {out} ({sz / (1024*1024):.2f} MiB)")
+    sz = write_packed_bin(out, b"EMBV7Q81", cfg, tensors)
+    print(f"[export] Ember v7 Split-Subspace INT8 -> {out} ({sz / (1024*1024):.2f} MiB, sem_ret_dims={cfg['sem_ret_dims']})")
     return cfg, w_fp32, w_q
 
 
 def export_spark(src: Path, out: Path) -> tuple[dict, dict, dict]:
     with open(src, "rb") as f:
         magic = f.read(8)
-        assert magic == b"NLSPK002", f"Expected NLSPK002, got {magic}"
+        assert magic in (b"NLSPK002", b"NLSPK003"), f"Expected NLSPK002/003, got {magic}"
         # SparkConfig struct layout on x86_64 Windows MinGW:
-        # 9 x uint64 (72 B) + 2 x float (8 B) + bool (1 B) + 7 B padding = 88 B!
-        raw_cfg = f.read(88)
+        # NLSPK002: 9 x uint64 (72 B) + 2 x float (8 B) + bool (1 B) + 7 B pad = 88 B
+        # NLSPK003: + 1 x uint64 residual_dims (8 B) = 96 B
+        cfg_size = 96 if magic == b"NLSPK003" else 88
+        raw_cfg = f.read(cfg_size)
         qs = struct.unpack("<9Q", raw_cfg[:72])
         fs = struct.unpack("<2f", raw_cfg[72:80])
         res_skip = bool(raw_cfg[80])
+        res_dims = struct.unpack("<Q", raw_cfg[88:96])[0] if magic == b"NLSPK003" else 0
         cfg = {
             "z_in_dim": qs[0],
             "meta_dims": qs[1],
@@ -378,8 +405,10 @@ def export_spark(src: Path, out: Path) -> tuple[dict, dict, dict]:
             "rope_theta": float(fs[0]),
             "rms_eps": float(fs[1]),
             "residual_skip": res_skip,
+            "residual_dims": int(res_dims),
         }
-        assert cfg["monarch_groups"] == 1, f"Expected Dense G=1 Spark, got G={cfg['monarch_groups']}"
+        assert cfg["monarch_groups"] == 1, f"Expected Dense G=1 Spark v4, got G={cfg['monarch_groups']}"
+        assert cfg["num_layers"] == 6 and cfg["residual_dims"] == 512, f"Unexpected Spark v4 config: {cfg}"
         w_in = read_fvec(f)
         b_in = read_fvec(f)
         ctx_emb = read_fvec(f)
@@ -432,8 +461,8 @@ def export_spark(src: Path, out: Path) -> tuple[dict, dict, dict]:
         add_q8(p + "w_up", w_fp32[p + "w_up"].reshape(F, D))
         add_q8(p + "w_down", w_fp32[p + "w_down"].reshape(D, F))
 
-    sz = write_packed_bin(out, b"SPKV3Q81", cfg, tensors)
-    print(f"[export] Spark v3.1 INT8 -> {out} ({sz / (1024*1024):.2f} MiB)")
+    sz = write_packed_bin(out, b"SPKV4Q81", cfg, tensors)
+    print(f"[export] Spark v4 (6L) INT8 -> {out} ({sz / (1024*1024):.2f} MiB, residual_dims={cfg['residual_dims']})")
     return cfg, w_fp32, w_q
 
 

@@ -1,26 +1,31 @@
 /* ==========================================================================
    js/spark-neural.js
-   - Real Trained Ember v6.2 (6L Dense D=1024) + Spark v3.1 (4L Bidirectional
-     Dense D=1024, Residual+z_full) Z-Space Retriever in Browser WebGPU
-     (with Automatic Bit-Exact CPU INT8 Fallback)
+   - Real Trained Ember v7 Split-Subspace (6L Dense D=1024, 512 Z_sem + 509 Z_lex + 3 Z_meta)
+     + Spark v4 (6L Bidirectional Dense D=1024, 3B-trained, Residual_dims=512)
+     Z-Space Retriever in Browser WebGPU (with Automatic Bit-Exact CPU INT8 Fallback)
    - Loads two compact 16-byte-aligned per-row INT8 binaries:
-     1) models/ember_v62_enc_int8.bin (EMBV6Q81, 69.5 MiB, cos=0.99995+)
-     2) models/spark_v31_int8.bin     (SPKV3Q81, 42.2 MiB, cos=0.9998+)
+     1) models/ember_v7_enc_int8.bin (EMBV7Q81, 69.5 MiB, cos=0.99995+)
+     2) models/spark_v4_int8.bin     (SPKV4Q81, 62.3 MiB, cos=0.99994+)
    - Features:
      * Shared WebGPU device singleton (AIStudio.getSharedWebGPU)
-     * Universal Core WGSL 1.0 shaders (ZERO shader-f16 needed!)
+     * Universal Core WGSL 1.0 shaders (8x tiled k_dense_int8, ZERO shader-f16 needed!)
      * ZERO per-call GPUBuffer / GPUBindGroup allocations
      * Optional prior-turn context clauses (ctx_emb) for cross-turn coreference
-     * CacheStorage persistence (download once, instant reload on revisit)
+     * CacheStorage persistence (download once, auto-prunes old v5/v6.2/v3.1 caches)
    ========================================================================== */
 (function (global) {
   "use strict";
 
   const AIStudio = (global.AIStudio = global.AIStudio || {});
 
-  const EMBER_URL_DEFAULT = "models/ember_v62_enc_int8.bin";
-  const SPARK_URL_DEFAULT = "models/spark_v31_int8.bin";
-  const CACHE_NAME = "spark-v31-weights-v1";
+  const EMBER_URL_DEFAULT = "models/ember_v7_enc_int8.bin";
+  const SPARK_URL_DEFAULT = "models/spark_v4_int8.bin";
+  const CACHE_NAME = "ember-v7-spark-v4-weights-v1";
+  const OBSOLETE_CACHES = [
+    "ember-v4-weights-v1",
+    "ember-v5-weights-v1",
+    "spark-v31-weights-v1",
+  ];
   const SPECIAL_TOKENS = [
     ["<|system|>", 256],
     ["<|user|>", 257],
@@ -585,11 +590,11 @@
 
       this.loadingPromise = (async () => {
         try {
-          if (onProgress) onProgress({ stage: "Checking browser cache for Ember v6.2 + Spark v3.1…", pct: 2 });
-          const eBuf = await this._fetchWithCache(eUrl, 72890000, "Ember v6.2 INT8", 2, 54, onProgress);
-          const sBuf = await this._fetchWithCache(sUrl, 44250000, "Spark v3.1 INT8", 54, 86, onProgress);
+          if (onProgress) onProgress({ stage: "Checking browser cache for Ember v7 + Spark v4…", pct: 2 });
+          const eBuf = await this._fetchWithCache(eUrl, 72890000, "Ember v7 INT8", 2, 50, onProgress);
+          const sBuf = await this._fetchWithCache(sUrl, 65320000, "Spark v4 INT8", 50, 86, onProgress);
 
-          if (onProgress) onProgress({ stage: "Parsing Ember v6.2 + Spark v3.1 weights…", pct: 88 });
+          if (onProgress) onProgress({ stage: "Parsing Ember v7 + Spark v4 weights…", pct: 88 });
           await new Promise((r) => setTimeout(r, 0));
           this.loadFromArrayBuffers(eBuf, sBuf);
 
@@ -602,14 +607,14 @@
           if (onProgress) {
             onProgress({
               stage: this.gpuReady
-                ? `Ember v6.2 + Spark v3.1 Ready · WebGPU (${this.adapterName})`
-                : "Ember v6.2 + Spark v3.1 Ready · CPU INT8",
+                ? `Ember v7 + Spark v4 Ready · WebGPU (${this.adapterName})`
+                : "Ember v7 + Spark v4 Ready · CPU INT8",
               pct: 100,
             });
           }
           return true;
         } catch (err) {
-          this.lastError = err?.message || "Failed to load Ember v6.2 + Spark v3.1";
+          this.lastError = err?.message || "Failed to load Ember v7 + Spark v4";
           this.loaded = false;
           throw err;
         } finally {
@@ -620,8 +625,8 @@
     }
 
     loadFromArrayBuffers(emberBuf, sparkBuf) {
-      const ep = parsePackedBin(emberBuf, "EMBV6Q81");
-      const sp = parsePackedBin(sparkBuf, "SPKV3Q81");
+      const ep = parsePackedBin(emberBuf, "EMBV7Q81");
+      const sp = parsePackedBin(sparkBuf, "SPKV4Q81");
       this.ecfg = ep.cfg;
       this.scfg = sp.cfg;
       this.cfg = { d_model: this.scfg.ret_dim, meta_dims: 0 };
@@ -637,6 +642,10 @@
       let cache = null;
       try {
         if (typeof caches !== "undefined") {
+          // Prune superseded Ember v4/v5 and Spark v3.1 caches automatically
+          for (const oldName of OBSOLETE_CACHES) {
+            caches.delete(oldName).catch(() => {});
+          }
           cache = await caches.open(CACHE_NAME);
           const cached = await cache.match(url);
           if (cached && cached.ok) {
@@ -1012,17 +1021,30 @@
         }
 
         const z = new Float32Array(D);
-        let ss = 0;
         for (let o = 0; o < Dsem; o++) {
           const wb = o * D;
           let acc = 0;
           for (let d = 0; d < D; d++) acc += pooled[d] * wSemQ[wb + d];
-          const val = acc * wSemS[o] + bSem[o];
-          z[o] = val;
-          ss += val * val;
+          z[o] = acc * wSemS[o] + bSem[o];
         }
-        const invN = 1.0 / Math.sqrt(ss + 1e-12);
-        for (let o = 0; o < Dsem; o++) z[o] *= invN;
+        // Exact NLEMB006 Split-Subspace normalization: [Z_sem(512) || Z_lex(509)], each scaled to 1/sqrt(2)
+        const semRetDims = ec.sem_ret_dims || 0;
+        if (semRetDims > 0 && semRetDims < Dsem) {
+          const cHalf = 0.7071067811865475;
+          let ss0 = 0;
+          for (let o = 0; o < semRetDims; o++) ss0 += z[o] * z[o];
+          const sc0 = cHalf / Math.sqrt(ss0 + 1e-12);
+          for (let o = 0; o < semRetDims; o++) z[o] *= sc0;
+          let ss1 = 0;
+          for (let o = semRetDims; o < Dsem; o++) ss1 += z[o] * z[o];
+          const sc1 = cHalf / Math.sqrt(ss1 + 1e-12);
+          for (let o = semRetDims; o < Dsem; o++) z[o] *= sc1;
+        } else {
+          let ss = 0;
+          for (let o = 0; o < Dsem; o++) ss += z[o] * z[o];
+          const invN = 1.0 / Math.sqrt(ss + 1e-12);
+          for (let o = 0; o < Dsem; o++) z[o] *= invN;
+        }
         for (let m = 0; m < M; m++) {
           let acc = bMeta[m];
           const wb = m * D;
@@ -1249,17 +1271,30 @@
         act.readNorm.unmap();
       }
 
+      const semRetDims = ec.sem_ret_dims || 0;
       const makeZ = (k) => {
         const z = new Float32Array(D);
         const sb = k * Dsem;
-        let ss = 0;
         for (let o = 0; o < Dsem; o++) {
-          const val = rawSem[sb + o];
-          z[o] = val;
-          ss += val * val;
+          z[o] = rawSem[sb + o];
         }
-        const invN = 1.0 / Math.sqrt(ss + 1e-12);
-        for (let o = 0; o < Dsem; o++) z[o] *= invN;
+        // Exact NLEMB006 Split-Subspace normalization: [Z_sem(512) || Z_lex(509)], each scaled to 1/sqrt(2)
+        if (semRetDims > 0 && semRetDims < Dsem) {
+          const cHalf = 0.7071067811865475;
+          let ss0 = 0;
+          for (let o = 0; o < semRetDims; o++) ss0 += z[o] * z[o];
+          const sc0 = cHalf / Math.sqrt(ss0 + 1e-12);
+          for (let o = 0; o < semRetDims; o++) z[o] *= sc0;
+          let ss1 = 0;
+          for (let o = semRetDims; o < Dsem; o++) ss1 += z[o] * z[o];
+          const sc1 = cHalf / Math.sqrt(ss1 + 1e-12);
+          for (let o = semRetDims; o < Dsem; o++) z[o] *= sc1;
+        } else {
+          let ss = 0;
+          for (let o = 0; o < Dsem; o++) ss += z[o] * z[o];
+          const invN = 1.0 / Math.sqrt(ss + 1e-12);
+          for (let o = 0; o < Dsem; o++) z[o] *= invN;
+        }
         const pb = k * D;
         for (let m = 0; m < M; m++) {
           let acc = bMeta[m];
@@ -1319,7 +1354,8 @@
         out[o] = acc * wOutS[o] + bOut[o];
       }
       if (sc.residual_skip && C < zList.length) {
-        const copyD = Math.min(R, Zsem);
+        const resDims = sc.residual_dims || 0;
+        const copyD = resDims > 0 ? Math.min(R, Zsem, resDims) : Math.min(R, Zsem);
         const za = zList[C];
         let zss = 0;
         for (let d = 0; d < copyD; d++) zss += za[d] * za[d];
@@ -1384,38 +1420,51 @@
         this._writeUniformU32F32(un.sCtx, [C, D, 0, 0]);
       }
 
-      const enc = dev.createCommandEncoder();
-      const pass = enc.beginComputePass();
       const lBlocks = (L + 7) >>> 3;
       const gDD = Math.ceil((lBlocks * D) / 64);
       const gDF = Math.ceil((lBlocks * F) / 64);
       const gSwi = Math.ceil((L * F) / 64);
       const gRope = Math.ceil((L * H * (dh >>> 1)) / 64);
-      pass.setPipeline(P.dense); pass.setBindGroup(0, BG.sIn); pass.dispatchWorkgroups(gDD);
+      const splitLayer = sc.num_layers >>> 1;
+
+      const encodeSparkRange = (pass, lStart, lEnd) => {
+        for (let l = lStart; l < lEnd; l++) {
+          const lb = BG.sLayers[l];
+          pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms1); pass.dispatchWorkgroups(L);
+          pass.setPipeline(P.dense);
+          pass.setBindGroup(0, lb.wq); pass.dispatchWorkgroups(gDD);
+          pass.setBindGroup(0, lb.wk); pass.dispatchWorkgroups(gDD);
+          pass.setBindGroup(0, lb.wv); pass.dispatchWorkgroups(gDD);
+          pass.setPipeline(P.rope);
+          pass.setBindGroup(0, BG.sRopeQ); pass.dispatchWorkgroups(gRope);
+          pass.setBindGroup(0, BG.sRopeK); pass.dispatchWorkgroups(gRope);
+          pass.setPipeline(P.mha); pass.setBindGroup(0, BG.sMha); pass.dispatchWorkgroups(L, H);
+          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wo); pass.dispatchWorkgroups(gDD);
+          pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms2); pass.dispatchWorkgroups(L);
+          pass.setPipeline(P.dense);
+          pass.setBindGroup(0, lb.wgate); pass.dispatchWorkgroups(gDF);
+          pass.setBindGroup(0, lb.wup); pass.dispatchWorkgroups(gDF);
+          pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.sSwi); pass.dispatchWorkgroups(gSwi);
+          pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wdown); pass.dispatchWorkgroups(gDD);
+        }
+      };
+
+      // Split 6L Spark across 2 lighter submits for silky compositor scheduling
+      const enc1 = dev.createCommandEncoder();
+      const pass1 = enc1.beginComputePass();
+      pass1.setPipeline(P.dense); pass1.setBindGroup(0, BG.sIn); pass1.dispatchWorkgroups(gDD);
       if (C > 0) {
-        pass.setPipeline(P.addCtx);
-        pass.setBindGroup(0, BG.sCtx);
-        pass.dispatchWorkgroups(Math.ceil((C * D) / 64));
+        pass1.setPipeline(P.addCtx);
+        pass1.setBindGroup(0, BG.sCtx);
+        pass1.dispatchWorkgroups(Math.ceil((C * D) / 64));
       }
-      for (let l = 0; l < sc.num_layers; l++) {
-        const lb = BG.sLayers[l];
-        pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms1); pass.dispatchWorkgroups(L);
-        pass.setPipeline(P.dense);
-        pass.setBindGroup(0, lb.wq); pass.dispatchWorkgroups(gDD);
-        pass.setBindGroup(0, lb.wk); pass.dispatchWorkgroups(gDD);
-        pass.setBindGroup(0, lb.wv); pass.dispatchWorkgroups(gDD);
-        pass.setPipeline(P.rope);
-        pass.setBindGroup(0, BG.sRopeQ); pass.dispatchWorkgroups(gRope);
-        pass.setBindGroup(0, BG.sRopeK); pass.dispatchWorkgroups(gRope);
-        pass.setPipeline(P.mha); pass.setBindGroup(0, BG.sMha); pass.dispatchWorkgroups(L, H);
-        pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wo); pass.dispatchWorkgroups(gDD);
-        pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, lb.rms2); pass.dispatchWorkgroups(L);
-        pass.setPipeline(P.dense);
-        pass.setBindGroup(0, lb.wgate); pass.dispatchWorkgroups(gDF);
-        pass.setBindGroup(0, lb.wup); pass.dispatchWorkgroups(gDF);
-        pass.setPipeline(P.swiglu); pass.setBindGroup(0, BG.sSwi); pass.dispatchWorkgroups(gSwi);
-        pass.setPipeline(P.dense); pass.setBindGroup(0, lb.wdown); pass.dispatchWorkgroups(gDD);
-      }
+      encodeSparkRange(pass1, 0, splitLayer);
+      pass1.end();
+      dev.queue.submit([enc1.finish()]);
+
+      const enc = dev.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      encodeSparkRange(pass, splitLayer, sc.num_layers);
       pass.setPipeline(P.rmsnorm); pass.setBindGroup(0, BG.sFinalNorm); pass.dispatchWorkgroups(L);
       pass.end();
 

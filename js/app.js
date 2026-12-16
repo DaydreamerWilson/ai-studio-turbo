@@ -435,11 +435,11 @@
       emberTopkSlider.value = String(s.emberTopK || 4);
       emberTopkVal.textContent = String(s.emberTopK || 4);
       emberExpandSelect.value = String(s.emberExpandNeighbors ?? 2);
-      emberModeSelect.value = s.emberMode || "spark-v3-webgpu";
+      emberModeSelect.value = s.emberMode || "spark-v4-webgpu";
       emberWebgpuToggle.checked = s.emberWebGPU !== false;
       emberCudaUrlInput.value = s.emberCudaUrl || "http://127.0.0.1:8787";
       emberCudaUrlWrap.hidden = emberModeSelect.value !== "local-cuda";
-      const isNeuralMode = emberModeSelect.value === "spark-v3-webgpu" || emberModeSelect.value === "ember-v4-webgpu";
+      const isNeuralMode = emberModeSelect.value === "spark-v4-webgpu";
       if (emberNeuralBox) emberNeuralBox.hidden = !isNeuralMode;
       updateEmberWebGPUChip();
       updateEmberNeuralUI();
@@ -1219,9 +1219,8 @@ for await (const chunk of response) {
     }
 
     function getEmberBrandLabel(mode = store.settings.emberMode) {
-      const m = mode || "spark-v3-webgpu";
-      if (m === "spark-v3-webgpu") return "Ember v6.2 + Spark v3.1";
-      if (m === "ember-v4-webgpu") return "Ember v5";
+      const m = mode || "spark-v4-webgpu";
+      if (m === "spark-v4-webgpu" || m === "spark-v3-webgpu" || m === "ember-v4-webgpu") return "Ember v7 + Spark v4";
       if (m === "local-cuda") return "Ember Local CUDA";
       if (m === "gemini") return "Ember Gemini Dense";
       return "Ember Hybrid";
@@ -1697,23 +1696,14 @@ for await (const chunk of response) {
     }
 
     function getActiveNeuralInfo(mode = store.settings.emberMode) {
-      const m = mode || "spark-v3-webgpu";
-      if (m === "spark-v3-webgpu") {
+      const m = mode || "spark-v4-webgpu";
+      if (m === "spark-v4-webgpu" || m === "spark-v3-webgpu" || m === "ember-v4-webgpu") {
         return {
-          mode: m,
+          mode: "spark-v4-webgpu",
           runtime: AIStudio.SparkNeural || null,
-          shortName: "Ember v6.2 + Spark v3.1 INT8",
-          idleText: "Ember v6.2 + Spark v3.1 INT8 (111.7 MiB · cached once)",
-          loadArgs: ["models/ember_v62_enc_int8.bin", "models/spark_v31_int8.bin"],
-        };
-      }
-      if (m === "ember-v4-webgpu") {
-        return {
-          mode: m,
-          runtime: AIStudio.EmberNeural || null,
-          shortName: "Ember v5 INT8",
-          idleText: "Ember v5 INT8 (53.6 MiB · cached once)",
-          loadArgs: ["models/ember_v5_enc_int8.bin"],
+          shortName: "Ember v7 + Spark v4 INT8",
+          idleText: "Ember v7 + Spark v4 INT8 (131.8 MiB · cached once)",
+          loadArgs: ["models/ember_v7_enc_int8.bin", "models/spark_v4_int8.bin"],
         };
       }
       return null;
@@ -1771,11 +1761,7 @@ for await (const chunk of response) {
       const alreadyInFlight = Boolean(neural.loadingPromise);
       const onProg = alreadyInFlight ? null : (p) => updateEmberNeuralUI(p);
       try {
-        if (info.mode === "spark-v3-webgpu") {
-          await neural.load(info.loadArgs[0], onProg, info.loadArgs[1]);
-        } else {
-          await neural.load(info.loadArgs[0], onProg);
-        }
+        await neural.load(info.loadArgs[0], onProg, info.loadArgs[1]);
         emberNeuralLoadFailed = false;
         updateEmberNeuralUI();
         if (EmberMemory && store.settings.emberEnabled) {
@@ -1820,7 +1806,7 @@ for await (const chunk of response) {
     emberModeSelect.addEventListener("change", () => {
       store.settings.emberMode = emberModeSelect.value;
       emberCudaUrlWrap.hidden = emberModeSelect.value !== "local-cuda";
-      const isNeural = emberModeSelect.value === "spark-v3-webgpu" || emberModeSelect.value === "ember-v4-webgpu";
+      const isNeural = emberModeSelect.value === "spark-v4-webgpu";
       if (emberNeuralBox) emberNeuralBox.hidden = !isNeural;
       const brand = getEmberBrandLabel(emberModeSelect.value);
       if (emberCardTitle) emberCardTitle.textContent = brand;

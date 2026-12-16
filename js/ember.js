@@ -619,9 +619,10 @@
       }
       this.dbPromise = new Promise((resolve) => {
         try {
-          // Reclaim superseded Ember v4 vector store on returning browsers
+          // Reclaim superseded Ember v4 / v5 / Spark v3.1 vector stores (prevents mixing old 1024-D vectors with v7+v4!)
           try { indexedDB.deleteDatabase("ember-v4-vec-cache"); } catch {}
-          const req = indexedDB.open("ember-v5-vec-cache", 1);
+          try { indexedDB.deleteDatabase("ember-v5-vec-cache"); } catch {}
+          const req = indexedDB.open("ember-v7-spark-v4-vec-cache", 1);
           req.onupgradeneeded = () => {
             const db = req.result;
             if (!db.objectStoreNames.contains("vecs")) {
@@ -1226,7 +1227,7 @@
 
     // Targeted neural encoding of specific candidate page indices (non-blocking, persistent-cached, time-budgeted!)
     async encodeNeuralPages(pageIndices, useWebGPU = true, signal = null, onProgress = null, budgetOpts = null, neuralOverride = null) {
-      const neural = neuralOverride || AIStudio.EmberNeural;
+      const neural = neuralOverride || AIStudio.SparkNeural;
       if (!neural || !neural.loaded) return 0;
       const isSpark = neural === AIStudio.SparkNeural;
       const targetDim = this._ensureNeuralDenseSpace(neural);
@@ -1387,9 +1388,9 @@
       return episodes;
     }
 
-    // Neural Ember v5 INT8 WebGPU/CPU embeddings (bounded, non-blocking, targeted!)
+    // Neural Ember v7 + Spark v4 INT8 WebGPU/CPU embeddings (bounded, non-blocking, targeted!)
     async ensureNeuralDenseEmbeddings(useWebGPU = true, maxBatch = 16, signal = null, onProgress = null) {
-      const neural = AIStudio.EmberNeural;
+      const neural = AIStudio.SparkNeural;
       if (!neural || !neural.loaded) return false;
       this._ensureNeuralDenseSpace(neural);
 
@@ -1432,7 +1433,7 @@
     }
 
     async encodeNeuralQuery(queryText, useWebGPU = true, neuralOverride = null) {
-      const neural = neuralOverride || AIStudio.EmberNeural;
+      const neural = neuralOverride || AIStudio.SparkNeural;
       if (!neural || !neural.loaded) return null;
       const targetDim = neural.cfg.d_model;
       const dSem = targetDim - (neural.cfg.meta_dims || 0);
@@ -2049,12 +2050,9 @@
     }
 
     _getNeuralRuntime(mode) {
-      const m = mode || "spark-v3-webgpu";
-      if (m === "spark-v3-webgpu" && AIStudio.SparkNeural) {
-        return { runtime: AIStudio.SparkNeural, name: "Ember v6.2 + Spark v3.1 INT8" };
-      }
-      if (m === "ember-v4-webgpu" && AIStudio.EmberNeural) {
-        return { runtime: AIStudio.EmberNeural, name: "Ember v5 Neural INT8" };
+      const m = mode || "spark-v4-webgpu";
+      if ((m === "spark-v4-webgpu" || m === "spark-v3-webgpu" || m === "ember-v4-webgpu") && AIStudio.SparkNeural) {
+        return { runtime: AIStudio.SparkNeural, name: "Ember v7 + Spark v4 INT8" };
       }
       return null;
     }
@@ -2091,7 +2089,7 @@
      */
     scheduleBackgroundNeuralIndex(session, settings, onProgress = null) {
       if (!session || !settings?.emberEnabled || this._isBackgroundPaused()) return;
-      const mode = settings.emberMode || "spark-v3-webgpu";
+      const mode = settings.emberMode || "spark-v4-webgpu";
       const nInfo = this._getNeuralRuntime(mode);
       if (!nInfo || !nInfo.runtime.loaded) return;
       const neural = nInfo.runtime;
@@ -2173,7 +2171,7 @@
         {
           name: "ember_search_memory",
           description:
-            "Search archived (evicted) earlier conversation turns using Ember v5 Neural INT8 + Episode centroids + hybrid semantic/lexical retrieval. For distant or conceptual recall, pass 2-4 varied synonym/concept queries in `queries` (or a brief hypothetical answer snippet) for Reciprocal Rank Fusion!",
+            "Search archived (evicted) earlier conversation turns using Ember v7 + Spark v4 Neural INT8 + 2-hop Concept-Link Graph + Episode centroids + hybrid semantic/lexical retrieval. For distant or conceptual recall, pass 2-4 varied synonym/concept queries in `queries` (or a brief hypothetical answer snippet) for Reciprocal Rank Fusion!",
           parameters: {
             type: "OBJECT",
             properties: {
@@ -2237,7 +2235,7 @@
         {
           name: "ember_get_fact_ledger",
           description:
-            "Query the Ember v5 Canonical World-State Fact Ledger for authoritative tracked entities, names, numbers, rules, and user-pinned facts across the full conversation.",
+            "Query the Ember Canonical World-State Fact Ledger for authoritative tracked entities, names, numbers, rules, and user-pinned facts across the full conversation.",
           parameters: {
             type: "OBJECT",
             properties: {
@@ -2282,7 +2280,7 @@
       const idx = this.getIndex(session);
       const turns = (session.turns || []).filter((t) => !t.streaming && (t.content || "").trim().length > 0);
       const excludeMinTurn = firstHotTurnIdx !== null ? firstHotTurnIdx : turns.length;
-      const mode = settings.emberMode || "spark-v3-webgpu";
+      const mode = settings.emberMode || "spark-v4-webgpu";
       const useGpu = settings.emberWebGPU !== false;
 
       if (name === "ember_get_fact_ledger") {
@@ -2631,7 +2629,7 @@
       const hotTurnsCount = Math.max(1, Number(settings.emberHotTurns || 4));
       const topK = Math.max(1, Number(settings.emberTopK || 4));
       const expandN = Math.max(0, Number(settings.emberExpandNeighbors ?? 2));
-      const mode = settings.emberMode || "spark-v3-webgpu";
+      const mode = settings.emberMode || "spark-v4-webgpu";
       const deliveryMode = this.resolveDeliveryMode(settings);
 
       // Token-aware Hot Window: keep at least `hotTurnsCount` recent turns, AND keep absorbing

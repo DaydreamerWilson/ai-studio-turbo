@@ -40,7 +40,7 @@
     emberHotTurns: 4,
     emberTopK: 4,
     emberExpandNeighbors: 2,
-    emberMode: "spark-v3-webgpu",
+    emberMode: "spark-v4-webgpu",
     emberWebGPU: true,
     emberCudaUrl: "http://127.0.0.1:8787",
   };
@@ -137,7 +137,12 @@
       try {
         const raw = localStorage.getItem(SETTINGS_KEY);
         if (!raw) return { ...DEFAULT_SETTINGS };
-        return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+        const merged = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+        // Auto-migrate retired Ember v5 / Spark v3.1 neural modes to Ember v7 + Spark v4
+        if (merged.emberMode === "ember-v4-webgpu" || merged.emberMode === "spark-v3-webgpu") {
+          merged.emberMode = "spark-v4-webgpu";
+        }
+        return merged;
       } catch {
         return { ...DEFAULT_SETTINGS };
       }
