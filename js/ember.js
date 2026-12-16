@@ -471,54 +471,123 @@
     return edits === 1;
   }
 
-  // Split a turn into ~128-token (~500-char) sentence-aware pages
-  function sliceTurnIntoPages(text, targetChars = 520) {
-    const clean = (text || "").trim();
-    if (!clean) return [];
-    if (clean.length <= targetChars * 1.25) return [clean];
+  // Zero-copy sentence-aware page slicer: returns lightweight { start, end } offsets into turn.content
+  // (Eliminates duplicating megabytes of raw turn strings across pages — ZLibrary cold-text style!)
+  function sliceTurnIntoPageSpans(text, targetChars = 520) {
+    const raw = String(text || "");
+    let lo = 0;
+    let hi = raw.length;
+    while (lo < hi && raw.charCodeAt(lo) <= 32) lo++;
+    while (hi > lo && raw.charCodeAt(hi - 1) <= 32) hi--;
+    if (lo >= hi) return [];
+    if (hi - lo <= targetChars * 1.25) return [{ start: lo, end: hi }];
 
-    const pages = [];
-    const paras = clean.split(/\n{2,}/);
-    let buf = "";
-
-    const flushBuf = () => {
-      const trimmed = buf.trim();
-      if (trimmed) pages.push(trimmed);
-      buf = "";
+    const spans = [];
+    const pushTrimmed = (a, b) => {
+      let s = a;
+      let e = b;
+      while (s < e && raw.charCodeAt(s) <= 32) s++;
+      while (e > s && raw.charCodeAt(e - 1) <= 32) e--;
+      if (s < e) spans.push({ start: s, end: e });
     };
 
-    for (let p = 0; p < paras.length; p++) {
-      const para = paras[p].trim();
-      if (!para) continue;
-      if (buf.length + para.length + 2 <= targetChars * 1.2) {
-        buf = buf ? `${buf}\n\n${para}` : para;
+    // Collect paragraph ranges [pStart, pEnd] directly in raw string
+    const paraRanges = [];
+    const sepRe = /\n{2,}/g;
+    let pStart = lo;
+    let m;
+    while ((m = sepRe.exec(raw)) !== null) {
+      if (m.index >= hi) break;
+      if (m.index > pStart) paraRanges.push([pStart, Math.min(m.index, hi)]);
+      pStart = m.index + m[0].length;
+    }
+    if (pStart < hi) paraRanges.push([pStart, hi]);
+
+    let bufStart = -1;
+    let bufEnd = -1;
+    const flushBuf = () => {
+      if (bufStart >= 0 && bufEnd > bufStart) pushTrimmed(bufStart, bufEnd);
+      bufStart = -1;
+      bufEnd = -1;
+    };
+
+    for (let p = 0; p < paraRanges.length; p++) {
+      let [ps, pe] = paraRanges[p];
+      while (ps < pe && raw.charCodeAt(ps) <= 32) ps++;
+      while (pe > ps && raw.charCodeAt(pe - 1) <= 32) pe--;
+      if (ps >= pe) continue;
+
+      if (bufStart >= 0 && pe - bufStart <= targetChars * 1.2) {
+        bufEnd = pe;
         continue;
       }
-      if (buf) flushBuf();
-      if (para.length <= targetChars * 1.25) {
-        buf = para;
+      if (bufStart >= 0) flushBuf();
+      if (pe - ps <= targetChars * 1.25) {
+        bufStart = ps;
+        bufEnd = pe;
         continue;
       }
-      // Split long paragraph along sentence boundaries
-      const sents = para.match(/[^.!?\n]+(?:[.!?]+|\n|$)/g) || [para];
-      for (let s = 0; s < sents.length; s++) {
-        const seg = sents[s].trim();
-        if (!seg) continue;
-        if (seg.length > targetChars * 1.35) {
-          if (buf) flushBuf();
-          for (let off = 0; off < seg.length; off += targetChars) {
-            pages.push(seg.slice(off, off + targetChars).trim());
+
+      // Split oversized paragraph along sentence boundaries while tracking exact offsets
+      const paraSub = raw.slice(ps, pe);
+      const sentRe = /[^.!?\n]+(?:[.!?]+|\n|$)/g;
+      let sm;
+      while ((sm = sentRe.exec(paraSub)) !== null) {
+        let ss = ps + sm.index;
+        let se = ss + sm[0].length;
+        while (ss < se && raw.charCodeAt(ss) <= 32) ss++;
+        while (se > ss && raw.charCodeAt(se - 1) <= 32) se--;
+        if (ss >= se) continue;
+
+        if (se - ss > targetChars * 1.35) {
+          flushBuf();
+          for (let off = ss; off < se; off += targetChars) {
+            pushTrimmed(off, Math.min(se, off + targetChars));
           }
           continue;
         }
-        if (buf.length + seg.length + 1 > targetChars * 1.15) {
+        if (bufStart >= 0 && se - bufStart > targetChars * 1.15) {
           flushBuf();
         }
-        buf = buf ? `${buf} ${seg}` : seg;
+        if (bufStart < 0) bufStart = ss;
+        bufEnd = se;
       }
     }
-    if (buf) flushBuf();
-    return pages;
+    flushBuf();
+    return spans;
+  }
+
+  // Lightweight page record: holds ZERO duplicated text string (slices turn.content lazily!)
+  // plus ZLibrary-style 8-edge Concept-Link Graph:
+  //   links[0]=prev, links[1]=next, links[2..5]=4 Semantic Z-kNN links, links[6..7]=2 Entity Hyperlinks
+  class EmberPage {
+    constructor(opts) {
+      this.id = opts.id;
+      this.turnIndex = opts.turnIndex;
+      this.turnId = opts.turnId;
+      this.role = opts.role;
+      this._turnRef = opts.turnRef;
+      this.charStart = opts.charStart;
+      this.charEnd = opts.charEnd;
+      this.textHash = opts.textHash;
+      this.tokens = opts.tokens;
+      this.terms = opts.terms;
+      this.tf = opts.tf;
+      this.qVec = opts.qVec;
+      this.scale = opts.scale;
+      this.density = opts.density;
+      this.originSalience = opts.originSalience;
+      this.denseQ = opts.denseQ;
+      this.denseScale = opts.denseScale;
+      this.links = new Int32Array(8);
+      this.links.fill(-1);
+    }
+
+    get text() {
+      const src = this._turnRef && this._turnRef.content;
+      if (!src) return "";
+      return src.slice(this.charStart, this.charEnd);
+    }
   }
 
   /* ========================================================================
@@ -674,11 +743,13 @@
       this.denseSum = null;
       this.neuralEncodedCount = 0;
 
-      // Pillar 2 & 3: World-State Fact Ledger & Unidirectional Protected-Entity Typo Lock
+      // Pillar 2 & 3: World-State Fact Ledger, Unidirectional Protected-Entity Lock & 8-Edge Concept Graph
       this.facts = [];          // { id, category, key, value, sourceTurn, pinned, manual, terms, qVec, scale }
       this.factKeyMap = new Map();
       this.protectedEntities = new Set(); // Opening-source immutable proper nouns
       this.entityFreq = new Map();
+      this.entityPages = new Map();       // entity -> Array<pageIdx> (for ZLibrary-style Entity Hyperlink edges)
+      this.graphEdgeCount = 0;
       this.seenSentHashes = new Set();
       this.lastQueryMeta = null;
       this._gpuLocal = null;
@@ -707,6 +778,8 @@
       }
       this.protectedEntities.clear();
       this.entityFreq.clear();
+      this.entityPages.clear();
+      this.graphEdgeCount = 0;
       this.seenSentHashes.clear();
     }
 
@@ -752,15 +825,16 @@
     }
 
     _ingestTurn(turn, turnIndex) {
-      const chunks = sliceTurnIntoPages(turn.content, 520);
+      const spans = sliceTurnIntoPageSpans(turn.content, 520);
       const isOpeningSource = turnIndex < 2;
       let added = 0;
 
-      for (let ci = 0; ci < chunks.length; ci++) {
-        const text = chunks[ci];
+      for (let ci = 0; ci < spans.length; ci++) {
+        const span = spans[ci];
+        const text = turn.content.slice(span.start, span.end);
         // Dedup exact repeated boilerplate pages in stress/long sessions
         const h = fnv1a32(text.slice(0, 220) + "|" + text.length);
-        const isDup = this.seenSentHashes.has(h) && chunks.length > 2;
+        const isDup = this.seenSentHashes.has(h) && spans.length > 2;
         if (!isDup) this.seenSentHashes.add(h);
 
         const terms = extractLexicalTerms(text);
@@ -813,12 +887,14 @@
           }
         }
 
-        this.pages.push({
+        const page = new EmberPage({
           id: pageIdx,
           turnIndex,
           turnId: turn.id,
           role: turn.role,
-          text,
+          turnRef: turn,
+          charStart: span.start,
+          charEnd: span.end,
           textHash,
           tokens,
           terms,
@@ -830,6 +906,10 @@
           denseQ,
           denseScale,
         });
+        this.pages.push(page);
+
+        // Wire ZLibrary-style 8-edge Concept-Link Graph incrementally (structural + entity hyperlinks + semantic Z-kNN)
+        this._wirePageGraph(page, properNouns);
 
         for (const term of tf.keys()) {
           let list = this.lexIndex.get(term);
@@ -850,6 +930,153 @@
         }
       }
       return added;
+    }
+
+    _setGraphLink(pg, slot, targetId) {
+      if (!pg || targetId < 0 || targetId === pg.id) return false;
+      const prev = pg.links[slot];
+      if (prev === targetId) return false;
+      pg.links[slot] = targetId;
+      if (prev < 0) this.graphEdgeCount++;
+      return true;
+    }
+
+    // Wire structural [0..1], entity hyperlinks [6..7], and initial semantic Z-kNN [2..5] for a new page (<0.2ms!)
+    _wirePageGraph(pg, properNouns) {
+      const pid = pg.id;
+      // [0] prev / [1] next structural chain
+      if (pid > 0) {
+        const prevPg = this.pages[pid - 1];
+        this._setGraphLink(pg, 0, prevPg.id);
+        this._setGraphLink(prevPg, 1, pid);
+      }
+
+      // [6..7] Cross-turn Entity Hyperlinks (connect to earliest canon mention + latest prior distant mention!)
+      if (properNouns && properNouns.length > 0) {
+        const uniq = [...new Set(properNouns)];
+        // Prefer rare or opening-protected entities first so links carry high signal
+        uniq.sort((a, b) => {
+          const pa = this.protectedEntities.has(a) ? 0 : 1;
+          const pb = this.protectedEntities.has(b) ? 0 : 1;
+          if (pa !== pb) return pa - pb;
+          return (this.entityFreq.get(a) || 1) - (this.entityFreq.get(b) || 1);
+        });
+
+        const pickedEntityTargets = [];
+        for (let i = 0; i < uniq.length; i++) {
+          const ent = uniq[i];
+          let plist = this.entityPages.get(ent);
+          if (!plist) {
+            plist = [];
+            this.entityPages.set(ent, plist);
+          }
+          // Find distant cross-turn matches before appending current page
+          if (pickedEntityTargets.length < 2 && plist.length > 0) {
+            const firstPid = plist[0];
+            if (
+              Math.abs(pg.turnIndex - this.pages[firstPid].turnIndex) >= 2 &&
+              !pickedEntityTargets.includes(firstPid)
+            ) {
+              pickedEntityTargets.push(firstPid);
+            }
+            if (pickedEntityTargets.length < 2 && plist.length > 1) {
+              const lastPid = plist[plist.length - 1];
+              if (
+                Math.abs(pg.turnIndex - this.pages[lastPid].turnIndex) >= 2 &&
+                !pickedEntityTargets.includes(lastPid)
+              ) {
+                pickedEntityTargets.push(lastPid);
+              }
+            }
+          }
+          if (plist.length < 64) plist.push(pid);
+        }
+
+        for (let k = 0; k < pickedEntityTargets.length && k < 2; k++) {
+          const tgtId = pickedEntityTargets[k];
+          this._setGraphLink(pg, 6 + k, tgtId);
+          // Back-link target page if it has a free entity slot (bidirectional 2-hop recall!)
+          const tgt = this.pages[tgtId];
+          if (tgt.links[6] < 0) this._setGraphLink(tgt, 6, pid);
+          else if (tgt.links[7] < 0 && tgt.links[6] !== pid) this._setGraphLink(tgt, 7, pid);
+        }
+      }
+
+      // [2..5] Initial Semantic Z-kNN cross-turn concept links (dense if already cached, else local INT8)
+      this._refreshSemanticLinksForPage(pg, Boolean(pg.denseQ));
+    }
+
+    // Populate/upgrade slots [2..5] (4 Semantic Z-kNN cross-turn links) in bounded O(min(N, 400)) time (<0.25ms!)
+    _refreshSemanticLinksForPage(pg, preferDense = true) {
+      const N = this.pages.length;
+      if (N < 3) return;
+      const useDense = Boolean(preferDense && pg.denseQ && pg.denseScale > 0);
+      const qA = useDense ? pg.denseQ : pg.qVec;
+      const sA = useDense ? pg.denseScale : pg.scale;
+      const dim = qA.length;
+      if (!dim || !sA) return;
+
+      const minCos = useDense ? 0.28 : 0.24;
+      const scanCap = 384;
+      const stride = N > scanCap ? Math.max(1, Math.floor(N / scanCap)) : 1;
+
+      // Track top-4 distant cross-turn pages
+      const topIds = [-1, -1, -1, -1];
+      const topCos = [minCos, minCos, minCos, minCos];
+
+      const consider = (other) => {
+        if (other.id === pg.id || Math.abs(other.turnIndex - pg.turnIndex) < 2) return;
+        const qB = useDense ? other.denseQ : other.qVec;
+        const sB = useDense ? other.denseScale : other.scale;
+        if (!qB || qB.length !== dim || !sB) return;
+        let dot = 0;
+        for (let d = 0; d < dim; d++) dot += qA[d] * qB[d];
+        const cos = dot * sA * sB;
+        if (cos <= topCos[3]) return;
+        // Insert sorted into 4-element top list (avoid duplicate turns)
+        let pos = 3;
+        while (pos > 0 && cos > topCos[pos - 1]) {
+          topCos[pos] = topCos[pos - 1];
+          topIds[pos] = topIds[pos - 1];
+          pos--;
+        }
+        topCos[pos] = cos;
+        topIds[pos] = other.id;
+      };
+
+      // Always scan opening anchor pages + strided full history + most recent 96 pages
+      const seenScan = new Set();
+      const recentStart = Math.max(0, N - 96);
+      for (let i = 0; i < Math.min(16, N); i++) {
+        seenScan.add(i);
+        consider(this.pages[i]);
+      }
+      for (let i = 0; i < recentStart; i += stride) {
+        if (seenScan.has(i)) continue;
+        seenScan.add(i);
+        consider(this.pages[i]);
+      }
+      for (let i = recentStart; i < N; i++) {
+        if (seenScan.has(i)) continue;
+        consider(this.pages[i]);
+      }
+
+      for (let k = 0; k < 4; k++) {
+        if (topIds[k] >= 0) {
+          this._setGraphLink(pg, 2 + k, topIds[k]);
+          // Back-wire reciprocal semantic link if target still has an open semantic slot
+          const tgt = this.pages[topIds[k]];
+          let hasAlready = false;
+          let freeSlot = -1;
+          for (let s = 2; s < 6; s++) {
+            if (tgt.links[s] === pg.id) { hasAlready = true; break; }
+            if (tgt.links[s] < 0 && freeSlot < 0) freeSlot = s;
+          }
+          if (!hasAlready && freeSlot >= 0) {
+            this._setGraphLink(tgt, freeSlot, pg.id);
+          }
+        }
+      }
     }
 
     _extractProperNouns(text) {
@@ -1025,6 +1252,8 @@
         pg.denseScale = scale;
         this.neuralEncodedCount++;
         for (let d = 0; d < dSem; d++) this.denseSum[d] += q[d] * scale;
+        // Upgrade this page's Semantic Z-kNN concept links [2..5] using real neural Ember/Spark vectors!
+        this._refreshSemanticLinksForPage(pg, true);
         if (gpuSt && emberWebGPU.device && pg.id < gpuSt.capacity) {
           const u32View = new Uint32Array(q.buffer, q.byteOffset, wordsPerPage);
           emberWebGPU.device.queue.writeBuffer(gpuSt.packedBuf, pg.id * wordsPerPage * 4, u32View);
@@ -1344,6 +1573,8 @@
       const lexicalWeight = opts.lexicalWeight !== undefined ? opts.lexicalWeight : 0.42;
 
       const scored = [];
+      const baseScoreByPage = new Float32Array(N);
+      baseScoreByPage.fill(-1e9);
       for (let i = 0; i < N; i++) {
         const pg = this.pages[i];
         if (pg.turnIndex >= excludeMinTurn) continue;
@@ -1353,16 +1584,68 @@
           (1.0 - lexicalWeight) * semCos +
           lexicalWeight * lexNorm +
           densityWeight * pg.density;
+        baseScoreByPage[i] = score;
         scored.push({
           pageIdx: i,
           score,
           semCos,
           lexNorm,
           density: pg.density,
+          hop: 1,
+          linkKind: "Direct",
+          viaTurn: -1,
         });
       }
 
       scored.sort((a, b) => b.score - a.score);
+
+      // ZLibrary 2-Hop Concept-Link Traversal: walk top Hop-1 winners' SemanticZ [2..5] & EntityHyperlink [6..7] edges!
+      const enableTwoHop = opts.enableTwoHop !== false;
+      if (enableTwoHop && scored.length > 0) {
+        const hop2Best = new Map(); // targetPid -> candidate
+        const seedCount = Math.min(Math.max(3, topK), scored.length);
+        for (let s = 0; s < seedCount; s++) {
+          const seed = scored[s];
+          if (seed.score <= 0.08) break;
+          const seedPg = this.pages[seed.pageIdx];
+          const links = seedPg.links;
+          if (!links) continue;
+          for (let slot = 2; slot < 8; slot++) {
+            const tgtId = links[slot];
+            if (tgtId < 0 || tgtId >= N) continue;
+            const tgtPg = this.pages[tgtId];
+            if (tgtPg.turnIndex >= excludeMinTurn) continue;
+            // Skip neighbors already inside the seed's +-expandNeighbors window
+            if (Math.abs(tgtId - seed.pageIdx) <= expandNeighbors) continue;
+            const kind = slot >= 6 ? "EntityHyperlink" : "SemanticZ";
+            const bridgeWeight = slot >= 6 ? 0.34 : 0.28;
+            const baseSc = baseScoreByPage[tgtId] > -1e8 ? baseScoreByPage[tgtId] : 0;
+            const hop2Score = Math.max(baseSc, seed.score * bridgeWeight + Math.max(0, baseSc) * 0.65);
+            const prev = hop2Best.get(tgtId);
+            if (!prev || hop2Score > prev.score) {
+              hop2Best.set(tgtId, {
+                pageIdx: tgtId,
+                score: hop2Score,
+                semCos: semScores[tgtId],
+                lexNorm: lexScores[tgtId] / maxLex,
+                density: tgtPg.density,
+                hop: 2,
+                linkKind: kind,
+                viaTurn: seedPg.turnIndex,
+              });
+            }
+          }
+        }
+        if (hop2Best.size > 0) {
+          for (const h2 of hop2Best.values()) {
+            // Only inject 2-hop candidate when the graph bridge genuinely lifts it above its raw 1-hop score
+            if (h2.score > baseScoreByPage[h2.pageIdx] + 0.015) {
+              scored.push(h2);
+            }
+          }
+          scored.sort((a, b) => b.score - a.score);
+        }
+      }
 
       // Select topK non-overlapping scene centers, then expand +-expandNeighbors!
       const chosen = [];
@@ -1390,6 +1673,9 @@
           semCos: cand.semCos,
           lexNorm: cand.lexNorm,
           density: cand.density,
+          hop: cand.hop || 1,
+          linkKind: cand.linkKind || "Direct",
+          viaTurn: cand.viaTurn !== undefined ? cand.viaTurn : -1,
           text: parts.join("\n"),
         });
       }
@@ -1593,6 +1879,7 @@
         numFacts: this.facts.length,
         numPinned: this.facts.filter((f) => f.manual || f.pinned).length,
         numProtectedEntities: this.protectedEntities.size,
+        numGraphEdges: this.graphEdgeCount || 0,
         totalTokens: this.totalTokens,
         vectorBytes: vecBytes,
         equivFp16KvBytes,
@@ -2608,7 +2895,10 @@
         for (let i = 0; i < retrievedHits.length; i++) {
           const h = retrievedHits[i];
           const snippet = h.text.length > remChars ? h.text.slice(0, Math.max(200, remChars)) + "…" : h.text;
-          const block = `[Memory Hit #${i + 1} | Turn ${h.turnIndex + 1} (${h.role}) | score=${Number(h.score || 0).toFixed(2)}]\n${snippet}`;
+          const hopTag = h.hop === 2 && h.viaTurn >= 0
+            ? ` | 2-hop ${h.linkKind === "EntityHyperlink" ? "entity" : "concept"} via T${h.viaTurn + 1}`
+            : "";
+          const block = `[Memory Hit #${i + 1} | Turn ${h.turnIndex + 1} (${h.role}) | score=${Number(h.score || 0).toFixed(2)}${hopTag}]\n${snippet}`;
           if (remChars < 180 && hitBlocks.length > 0) break;
           hitBlocks.push(block);
           remChars -= block.length;

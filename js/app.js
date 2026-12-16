@@ -1268,8 +1268,11 @@ for await (const chunk of response) {
       const kvRatio = Math.round(meta.stats?.kvCompressionRatio || 0);
       $("ember-stat-kv-sub").textContent =
         kvRatio > 1 ? `${kvRatio.toLocaleString()}× smaller than FP16 KV` : "INT8 concept vectors";
+      const edges = meta.stats?.numGraphEdges || 0;
       $("ember-stat-pages").textContent = `${pages.toLocaleString()} pages`;
-      $("ember-stat-facts").textContent = `${facts} facts · ${meta.stats?.numProtectedEntities || 0} protected entities`;
+      $("ember-stat-facts").textContent = edges > 0
+        ? `${facts} facts · ${edges.toLocaleString()} graph links`
+        : `${facts} facts · ${meta.stats?.numProtectedEntities || 0} protected entities`;
       $("ember-stat-latency").textContent = `${Number(meta.queryMs || 0).toFixed(2)} ms`;
       $("ember-stat-backend").textContent = meta.backendUsed || "Hybrid Local INT8";
 
@@ -1449,12 +1452,16 @@ for await (const chunk of response) {
       resultsEl.innerHTML = hits
         .map((h, i) => {
           const snippet = Markdown.escapeHtml(String(h.text || "").slice(0, 520));
+          const hopBadge = h.hop === 2 && h.viaTurn >= 0
+            ? `<span class="ember-hop-pill">${h.linkKind === "EntityHyperlink" ? "2-hop Entity" : "2-hop Concept"} via T${h.viaTurn + 1}</span>`
+            : "";
           return `
             <article class="ember-hit-card">
               <div class="ember-hit-head">
                 <div class="ember-hit-title">
                   <strong>#${i + 1} · Turn ${h.turnIndex + 1} (${Markdown.escapeHtml(h.role)})</strong>
                   <span class="ember-score-pill">score ${Number(h.score || 0).toFixed(2)}</span>
+                  ${hopBadge}
                   <span class="ember-score-sub">sem ${Number(h.semCos || 0).toFixed(2)} · lex ${Number(h.lexNorm || 0).toFixed(2)} · dens ${Number(h.density || 0).toFixed(2)}</span>
                 </div>
                 <button type="button" class="turn-action-btn" data-jump-turn="${h.turnIndex}">Jump to turn</button>
