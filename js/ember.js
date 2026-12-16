@@ -755,6 +755,7 @@
       this.kwCache = new Map();           // kwLower -> { kw, hash, pageIds, qVec, scale, denseQ, denseScale }
       this.kwList = [];
       this.kwNeuralEncodedCount = 0;
+      this.kwDenseSum = null;
       this.seenSentHashes = new Set();
       this.lastQueryMeta = null;
       this._gpuLocal = null;
@@ -788,6 +789,7 @@
       this.kwCache.clear();
       this.kwList = [];
       this.kwNeuralEncodedCount = 0;
+      this.kwDenseSum = null;
       this.seenSentHashes.clear();
     }
 
@@ -1235,14 +1237,17 @@
         cands.push(clean);
       };
 
-      // 1) Named entities / proper nouns first
+      // 1) Named entities / proper nouns (prefer multi-word entities like "Captain Vesper", "Pier Seven")
       if (Array.isArray(properNouns)) {
         for (let i = 0; i < properNouns.length && cands.length < 3; i++) {
-          pushCand(properNouns[i]);
+          if (properNouns[i].includes(" ") || properNouns[i].length >= 5) {
+            pushCand(properNouns[i]);
+          }
         }
       }
 
-      // 2) High-signal 2-word content bigrams (e.g. "leather sofa", "bronze key", "radio frequency")
+      // 2) High-signal 2-3 word contextual content phrases (e.g. "leather sofa", "living room", "radio frequency")
+      // (Avoid isolated 1-word KWs in neural cache: S=1 single-token inputs collapse in 8K BPE causal encoders!)
       const rawWords = String(text || "").match(/[A-Za-z][A-Za-z'-]{2,}/g) || [];
       const contentSeq = [];
       for (let i = 0; i < rawWords.length; i++) {
@@ -1252,16 +1257,14 @@
           contentSeq.push({ idx: i, w, wl });
         }
       }
-      for (let i = 0; i + 1 < contentSeq.length && cands.length < 5; i++) {
-        if (contentSeq[i + 1].idx === contentSeq[i].idx + 1) {
-          pushCand(`${contentSeq[i].w.toLowerCase()} ${contentSeq[i + 1].w.toLowerCase()}`);
+      for (let i = 0; i + 2 < contentSeq.length && cands.length < 5; i++) {
+        if (contentSeq[i + 1].idx <= contentSeq[i].idx + 2 && contentSeq[i + 2].idx <= contentSeq[i + 1].idx + 2) {
+          pushCand(`${contentSeq[i].wl} ${contentSeq[i + 1].wl} ${contentSeq[i + 2].wl}`);
         }
       }
-
-      // 3) Standalone salient content nouns (prefer >= 4 chars so "sofa", "couch", "vault" are directly cached!)
-      for (let i = 0; i < contentSeq.length && cands.length < 7; i++) {
-        if (contentSeq[i].wl.length >= 4) {
-          pushCand(contentSeq[i].wl);
+      for (let i = 0; i + 1 < contentSeq.length && cands.length < 7; i++) {
+        if (contentSeq[i + 1].idx === contentSeq[i].idx + 1) {
+          pushCand(`${contentSeq[i].wl} ${contentSeq[i + 1].wl}`);
         }
       }
 
@@ -1282,6 +1285,9 @@
             denseQ = cached.q;
             denseScale = cached.scale;
             this.kwNeuralEncodedCount++;
+            if (this.kwDenseSum && denseQ.length <= this.kwDenseSum.length) {
+              for (let d = 0; d < denseQ.length; d++) this.kwDenseSum[d] += denseQ[d] * denseScale;
+            }
           }
           entry = {
             kw,
@@ -1321,14 +1327,21 @@
       const cachedMap = await emberVecCache.getMany(keys, targetDim);
       if (signal?.aborted) return 0;
 
+      const attachKwDense = (e, q, scale) => {
+        e.denseQ = q;
+        e.denseScale = scale;
+        this.kwNeuralEncodedCount++;
+        if (this.kwDenseSum) {
+          for (let d = 0; d < dSem; d++) this.kwDenseSum[d] += q[d] * scale;
+        }
+      };
+
       const todo = [];
       for (let i = 0; i < missing.length; i++) {
         const e = missing[i];
         const hit = cachedMap.get(e.hash);
         if (hit) {
-          e.denseQ = hit.q;
-          e.denseScale = hit.scale;
-          this.kwNeuralEncodedCount++;
+          attachKwDense(e, hit.q, hit.scale);
         } else {
           todo.push(e);
         }
@@ -1344,9 +1357,7 @@
         const e = todo[i];
         const memHit = emberVecCache.getMem(e.hash, targetDim);
         if (memHit) {
-          e.denseQ = memHit.q;
-          e.denseScale = memHit.scale;
-          this.kwNeuralEncodedCount++;
+          attachKwDense(e, memHit.q, memHit.scale);
           continue;
         }
         const z = await neural.encodeText(e.kw, useWebGPU);
@@ -1355,9 +1366,7 @@
         semPad.set(z.subarray(0, dSem), 0);
         const { q, scale } = quantizeInt8(semPad);
         emberVecCache.set(e.hash, q, scale, true);
-        e.denseQ = q;
-        e.denseScale = scale;
-        this.kwNeuralEncodedCount++;
+        attachKwDense(e, q, scale);
         encoded++;
 
         if (onProgress) onProgress({ done: encoded, total: limit });
@@ -1374,7 +1383,8 @@
       return encoded;
     }
 
-    // Score deduplicated KW Cache against query vector (<0.15ms CPU) and lift matching pages!
+    // Score deduplicated KW Cache against KW-centered query vector (<0.15ms CPU) using SINGLE BEST KW per page!
+    // (Never stacks multiple mediocre KWs additively; keeps all sem scores cleanly calibrated in [0, 1]!)
     _applyKwCacheBoost(semScores, queryText, denseQueryVec, excludeMinTurn) {
       const matchedKwByPage = new Map();
       if (!denseQueryVec || this.kwNeuralEncodedCount === 0 || this.kwList.length === 0) {
@@ -1382,30 +1392,59 @@
       }
       const qWords = String(queryText || "").trim().split(/\s+/).filter(Boolean).length;
       const isShortQuery = qWords <= 5;
-      const minCos = isShortQuery ? 0.28 : 0.36;
       const dim = denseQueryVec.length;
 
+      // Build KW-space centered query vector from raw uncentered z (avoids page-mean vs KW-mean mismatch!)
+      const rawZ = denseQueryVec._rawZ && denseQueryVec._rawZ.length >= dim ? denseQueryVec._rawZ : denseQueryVec;
+      const kwN = this.kwNeuralEncodedCount;
+      const alphaKw = kwN >= 8 ? Math.min(0.65, 0.65 * ((kwN - 4) / (kwN + 12))) : 0;
+      const qKw = new Float32Array(dim);
+      const invKw = alphaKw > 0 && this.kwDenseSum ? alphaKw / kwN : 0;
+      let qss = 0;
+      for (let d = 0; d < dim; d++) {
+        const v = rawZ[d] - (invKw > 0 ? this.kwDenseSum[d] * invKw : 0);
+        qKw[d] = v;
+        qss += v * v;
+      }
+      const qInv = 1.0 / Math.sqrt(qss + 1e-12);
+      for (let d = 0; d < dim; d++) qKw[d] *= qInv;
+
+      let kwBias = 0;
+      if (alphaKw > 0 && this.kwDenseSum) {
+        let muDot = 0;
+        const invCnt = 1.0 / kwN;
+        for (let d = 0; d < dim; d++) muDot += qKw[d] * (this.kwDenseSum[d] * invCnt);
+        if (muDot > 0) kwBias = alphaKw * muDot;
+      }
+
+      const minCos = isShortQuery ? 0.52 : 0.48;
+      // Pass 1: find the SINGLE highest-scoring multi-word KW per page
       for (let i = 0; i < this.kwList.length; i++) {
         const entry = this.kwList[i];
         if (!entry.denseQ || entry.denseQ.length !== dim || !entry.denseScale) continue;
+        // Skip 1-word entries for neural dot (guards against single-token cone false positives)
+        if (!entry.kw.includes(" ") && entry.kw.length < 6) continue;
         let dot = 0;
         const qv = entry.denseQ;
-        for (let d = 0; d < dim; d++) dot += denseQueryVec[d] * qv[d];
-        const cos = dot * entry.denseScale;
+        for (let d = 0; d < dim; d++) dot += qKw[d] * qv[d];
+        const cos = Math.max(0, dot * entry.denseScale - kwBias);
         if (cos < minCos) continue;
-        // Short queries benefit heavily from exact/synonym KW-cache hits; long queries get gentle additive lift
         for (let k = 0; k < entry.pageIds.length; k++) {
           const pid = entry.pageIds[k];
           if (pid >= this.pages.length || this.pages[pid].turnIndex >= excludeMinTurn) continue;
-          const lifted = isShortQuery
-            ? Math.max(semScores[pid] + 0.14 * cos, cos * 0.94)
-            : Math.max(semScores[pid], semScores[pid] + 0.16 * cos);
-          semScores[pid] = lifted;
           const prev = matchedKwByPage.get(pid);
           if (!prev || cos > prev.cos) {
             matchedKwByPage.set(pid, { kw: entry.kw, cos });
           }
         }
+      }
+
+      // Pass 2: apply ONE bounded additive/max lift per page (strictly capped <= 1.0)
+      for (const [pid, hit] of matchedKwByPage.entries()) {
+        const boosted = isShortQuery
+          ? Math.max(semScores[pid], Math.min(1.0, semScores[pid] * 0.5 + hit.cos * 0.55))
+          : Math.max(semScores[pid], Math.min(1.0, semScores[pid] + 0.20 * hit.cos));
+        semScores[pid] = Math.min(1.0, boosted);
       }
       return matchedKwByPage;
     }
@@ -1415,6 +1454,7 @@
       if (this.denseDim !== targetDim) {
         this.denseDim = targetDim;
         this.denseSum = new Float64Array(targetDim);
+        this.kwDenseSum = new Float64Array(targetDim);
         this.neuralEncodedCount = 0;
         for (let i = 0; i < this.pages.length; i++) {
           this.pages[i].denseQ = null;
@@ -1427,6 +1467,8 @@
         }
         emberWebGPU.destroySessionState(this._gpuDense);
         this._gpuDense = null;
+      } else if (!this.kwDenseSum) {
+        this.kwDenseSum = new Float64Array(targetDim);
       }
       return targetDim;
     }
@@ -1646,7 +1688,13 @@
       const z = await neural.encodeText(queryText, useWebGPU);
       const qVec = new Float32Array(targetDim);
       const encodedPages = this.neuralEncodedCount;
-      const invN = encodedPages > 0 ? 0.25 / encodedPages : 0;
+      // Adaptive anisotropic cone removal ("All-but-the-Top"):
+      // Gently ramps from 0 (tiny <4-page chats) up to 0.65 (large chats), stripping the shared
+      // prose cone so unrelated pages sit near 0.0 while true semantic/KW hits stay crisp!
+      const alpha = encodedPages >= 4
+        ? Math.min(0.65, 0.65 * ((encodedPages - 2) / (encodedPages + 6)))
+        : 0;
+      const invN = alpha > 0 ? alpha / encodedPages : 0;
       let ss = 0;
       for (let d = 0; d < dSem; d++) {
         const v = z[d] - (this.denseSum ? this.denseSum[d] * invN : 0);
@@ -1655,6 +1703,14 @@
       }
       const inv = 1.0 / Math.sqrt(ss + 1e-12);
       for (let d = 0; d < dSem; d++) qVec[d] *= inv;
+      // Attach exact two-sided centering scalar bias: alpha * (qVec · mu) so stored INT8 vectors stay untouched!
+      let muDot = 0;
+      if (alpha > 0 && this.denseSum) {
+        const invCnt = 1.0 / encodedPages;
+        for (let d = 0; d < dSem; d++) muDot += qVec[d] * (this.denseSum[d] * invCnt);
+      }
+      qVec._anisoBias = alpha > 0 && muDot > 0 ? alpha * muDot : 0;
+      qVec._rawZ = z;
       return qVec;
     }
 
@@ -1738,12 +1794,13 @@
       const qTerms = extractLexicalTerms(queryText);
       const qLocal = encodeLocalFloat(queryText, qTerms);
 
-      // Mean-center query vector (z - mu) to prevent anisotropy bias (exact Ember v5 trick!)
-      const invN = 1.0 / Math.max(1, N);
+      // Adaptive mean-center local query vector to strip anisotropic baseline cone
+      const alpha = N >= 4 ? Math.min(0.65, 0.65 * ((N - 2) / (N + 6))) : 0;
+      const invN = alpha > 0 ? alpha / N : 0;
       const qCentered = new Float32Array(LOCAL_VEC_DIM);
       let qNormSq = 0;
       for (let d = 0; d < LOCAL_VEC_DIM; d++) {
-        const val = qLocal[d] - this.vecSum[d] * invN * 0.25;
+        const val = qLocal[d] - this.vecSum[d] * invN;
         qCentered[d] = val;
         qNormSq += val * val;
       }
@@ -1875,12 +1932,12 @@
         while (hi >= lo && this.pages[hi].turnIndex >= excludeMinTurn) hi--;
         if (lo > hi) continue;
 
-        // Check overlap or adjacency with any already-chosen hit
+        // Check strict overlap with any already-chosen hit (only merge genuinely overlapping windows!)
         let overlapIdx = -1;
         let multiOverlap = false;
         for (let c = 0; c < chosen.length; c++) {
           const h = chosen[c];
-          if (lo <= h.spanEnd + 1 && hi >= h.spanStart - 1) {
+          if (lo <= h.spanEnd && hi >= h.spanStart) {
             if (overlapIdx === -1) overlapIdx = c;
             else { multiOverlap = true; break; }
           }
@@ -1952,6 +2009,7 @@
       const { qCentered, lexScores, maxLex } = this._prepareQuery(queryText);
 
       const semScores = new Float32Array(N);
+      const anisoBias = (denseQueryVec && denseQueryVec._anisoBias) ? denseQueryVec._anisoBias : 0;
       for (let i = 0; i < N; i++) {
         const pg = this.pages[i];
         if (pg.turnIndex >= excludeMinTurn) continue;
@@ -1959,7 +2017,7 @@
           let dot = 0;
           const qv = pg.denseQ;
           for (let d = 0; d < qv.length; d++) dot += denseQueryVec[d] * qv[d];
-          semScores[i] = dot * pg.denseScale;
+          semScores[i] = Math.max(0, dot * pg.denseScale - anisoBias);
         } else {
           let dot = 0;
           const qv = pg.qVec;
@@ -2029,6 +2087,18 @@
             const qv = pg.qVec;
             for (let d = 0; d < LOCAL_VEC_DIM; d++) dot += qCentered[d] * qv[d];
             semScores[i] = dot * pg.scale;
+          }
+        }
+      }
+
+      // Apply exact two-sided anisotropic cone subtraction on neural-scored pages (zero extra GPU work!)
+      const anisoBias = (denseQueryVec && denseQueryVec._anisoBias) ? denseQueryVec._anisoBias : 0;
+      if (anisoBias > 0) {
+        const excludeMinTurnAniso = opts.excludeMinTurn !== undefined ? opts.excludeMinTurn : Infinity;
+        for (let i = 0; i < N; i++) {
+          const pg = this.pages[i];
+          if (pg.turnIndex < excludeMinTurnAniso && pg.denseQ && pg.denseQ.length === denseQueryVec.length) {
+            semScores[i] = Math.max(0, semScores[i] - anisoBias);
           }
         }
       }
